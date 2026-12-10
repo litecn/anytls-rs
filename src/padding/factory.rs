@@ -22,8 +22,13 @@ pub struct PaddingFactory {
     md5: String,
 }
 
-/// Global padding factory
-static DEFAULT_FACTORY: std::sync::OnceLock<Arc<PaddingFactory>> = std::sync::OnceLock::new();
+/// Global padding factory.
+///
+/// Wrapped in an RwLock (not OnceLock) because the server can push an
+/// `UpdatePaddingScheme` frame at any time, replacing the factory after the
+/// process has already read the default one.
+static DEFAULT_FACTORY: std::sync::RwLock<Option<Arc<PaddingFactory>>> =
+    std::sync::RwLock::new(None);
 
 impl PaddingFactory {
     /// Create a new PaddingFactory from raw scheme bytes
@@ -50,25 +55,36 @@ impl PaddingFactory {
     /// Get the default padding factory
     ///
     /// Note: This is not the `Default` trait implementation to avoid confusion
-    /// with creating a new factory. This returns a shared singleton instance.
+    /// with creating a new factory. This returns a shared singleton instance,
+    /// which may have been replaced by [`update_default`] (e.g. after the
+    /// server pushed its scheme via `UpdatePaddingScheme`).
     #[allow(clippy::should_implement_trait)]
     pub fn default() -> Arc<Self> {
-        DEFAULT_FACTORY
-            .get_or_init(|| {
-                Arc::new(
-                    Self::new(DEFAULT_PADDING_SCHEME.as_bytes())
-                        .expect("default padding scheme should be valid"),
-                )
-            })
-            .clone()
+        if let Some(factory) = DEFAULT_FACTORY.read().unwrap().as_ref() {
+            return factory.clone();
+        }
+        let factory = Arc::new(
+            Self::new(DEFAULT_PADDING_SCHEME.as_bytes())
+                .expect("default padding scheme should be valid"),
+        );
+        let mut guard = DEFAULT_FACTORY.write().unwrap();
+        // Another thread may have initialized (or updated) it meanwhile.
+        let current = guard.clone().unwrap_or_else(|| factory.clone());
+        if guard.is_none() {
+            *guard = Some(factory);
+        }
+        current
     }
 
     /// Update the default padding factory
+    ///
+    /// Used by clients when the server pushes its scheme via
+    /// `UpdatePaddingScheme`; subsequent [`PaddingFactory::default`] calls
+    /// (and new sessions) pick up the new scheme.
     pub fn update_default(raw_scheme: &[u8]) -> Result<(), String> {
         let factory = Arc::new(Self::new(raw_scheme)?);
-        DEFAULT_FACTORY
-            .set(factory)
-            .map_err(|_| "failed to update default factory".to_string())
+        *DEFAULT_FACTORY.write().unwrap() = Some(factory);
+        Ok(())
     }
 
     /// Get the stop value
@@ -171,5 +187,29 @@ mod tests {
         let factory2 = PaddingFactory::new(DEFAULT_PADDING_SCHEME.as_bytes()).unwrap();
 
         assert_eq!(factory1.md5(), factory2.md5());
+    }
+
+    #[test]
+    fn test_custom_scheme_random_padding0() {
+        // A loaded scheme (e.g. padding.txt) may randomize the first packet
+        // padding like ssrlive v0.5.4: 0=30-300.
+        let scheme = r#"stop=8
+0=30-300
+1=100-400"#;
+        let factory = PaddingFactory::new(scheme.as_bytes()).unwrap();
+
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..100 {
+            let sizes = factory.generate_record_payload_sizes(0);
+            assert_eq!(sizes.len(), 1);
+            assert!(
+                (30..=300).contains(&sizes[0]),
+                "padding0 out of range: {}",
+                sizes[0]
+            );
+            seen.insert(sizes[0]);
+        }
+        // Randomness sanity check: 100 draws should not all be identical.
+        assert!(seen.len() > 1, "padding0 should be randomized");
     }
 }

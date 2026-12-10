@@ -142,6 +142,7 @@ anytls-rs/
 | `-T, --idle-session-timeout <SECS>` | 推荐空闲超时 |
 | `-M, --min-idle-session <COUNT>` | 推荐保持的空闲会话数 |
 | `--outbound-proxy <URL>` | 出站流量走上游 SOCKS5 代理：`socks5://[user:pass@]host:port` |
+| `--padding-scheme <FILE>` | padding 方案文件（可选；如 `0=30-300` 可随机化首包填充） |
 | `-V, --version` | 显示版本信息 |
 | `-h, --help` | 显示帮助信息 |
 

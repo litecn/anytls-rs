@@ -917,7 +917,7 @@ impl Session {
 
         // Log what we're about to send
         if buffer.len() >= 7 {
-            tracing::info!(
+            tracing::debug!(
                 "[Session] About to send frame header: cmd={}, stream_id={:?}, data_len={:?}, total_buffer_len={}",
                 buffer[0],
                 u32::from_be_bytes([buffer[1], buffer[2], buffer[3], buffer[4]]),
@@ -949,17 +949,20 @@ impl Session {
             if let Err(e) = writer.flush().await {
                 return Err(self.handle_io_error("flush_without_padding", e).await);
             }
-            tracing::info!(
+            tracing::debug!(
                 "[Session] write_with_padding: Successfully wrote {} bytes to connection",
                 buffer.len()
             );
             return Ok(());
         }
 
-        // Increment packet counter
+        // Packet numbers are 1-based, matching the reference (Go) implementation:
+        // the first padded record is keyed "1", and padding stops once the
+        // counter reaches `stop`.
         let pkt = self
             .pkt_counter
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .saturating_add(1);
         let padding_factory = {
             let padding_guard = self.padding.read().await;
             padding_guard.clone()
@@ -967,9 +970,8 @@ impl Session {
         let stop = padding_factory.stop();
 
         if pkt >= stop {
-            // Stop padding after stop packets
-            // Note: We should probably disable send_padding, but that requires mutable access
-            // For now, just write directly
+            // Past the last padded record: write directly (send_padding stays
+            // set, but every subsequent packet takes this fast path).
             let mut writer = self.writer.lock().await;
             if let Err(e) = writer.write_all(&buffer).await {
                 return Err(self.handle_io_error("write_no_padding_stop", e).await);

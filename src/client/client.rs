@@ -1,7 +1,7 @@
 //! AnyTLS Client implementation
 
 use crate::client::{SessionPool, SessionPoolConfig};
-use crate::padding::PaddingFactory;
+use crate::padding::{DEFAULT_PADDING_SCHEME, PaddingFactory};
 use crate::session::{Session, SessionHeartbeatConfig};
 use crate::util::{AnyTlsError, Result, configure_tcp_stream, hash_password, send_authentication};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -62,6 +62,20 @@ impl Client {
             padding,
             session_pool,
             pool_config,
+        }
+    }
+
+    /// Resolve the padding factory to use for a new session.
+    ///
+    /// If the caller supplied the built-in default scheme, the *current*
+    /// global default is used instead: the server may have pushed its own
+    /// scheme via `UpdatePaddingScheme` after the client was constructed.
+    /// An explicitly supplied custom scheme is kept as-is.
+    fn current_padding(&self) -> Arc<PaddingFactory> {
+        if self.padding.raw_scheme() == DEFAULT_PADDING_SCHEME.as_bytes() {
+            PaddingFactory::default()
+        } else {
+            self.padding.clone()
         }
     }
 
@@ -285,7 +299,8 @@ impl Client {
         // Split TLS stream into reader and writer
         let (reader, mut writer) = tokio::io::split(tls_stream);
         tracing::trace!("[Client] Sending authentication");
-        send_authentication(&mut writer, &self.password_hash, &self.padding).await?;
+        let padding = self.current_padding();
+        send_authentication(&mut writer, &self.password_hash, &padding).await?;
         tracing::debug!("[Client] Authentication sent successfully");
 
         // Create session with reader and writer
@@ -296,7 +311,7 @@ impl Client {
         let session = Arc::new(Session::new_client(
             reader,
             writer,
-            self.padding.clone(),
+            padding,
             Some(heartbeat_config),
         ));
 

@@ -141,6 +141,7 @@ For a responsibility-oriented overview, see `docs/00-project-radar.md`.
 | `-T, --idle-session-timeout <SECS>` | Hint for idle timeout |
 | `-M, --min-idle-session <COUNT>` | Hint for minimum warm idle sessions |
 | `--outbound-proxy <URL>` | Route outbound traffic through an upstream SOCKS5 proxy: `socks5://[user:pass@]host:port` |
+| `--padding-scheme <FILE>` | Padding scheme file (optional; e.g. `0=30-300` randomizes first-packet padding) |
 | `-V, --version` | Show version information |
 | `-h, --help` | Show help message |
 

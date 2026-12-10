@@ -168,6 +168,8 @@ async fn main() -> Result<()> {
     let tls_connector = TlsConnector::from(client_config);
 
     // Create padding factory & session pool config
+    // The client starts with the default scheme; if it mismatches the server,
+    // the server pushes its scheme via UpdatePaddingScheme after handshake.
     let padding = PaddingFactory::default();
     let mut pool_config = SessionPoolConfig::default();
     if let Some(secs) = idle_check_interval {
