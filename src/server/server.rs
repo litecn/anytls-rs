@@ -206,9 +206,12 @@ async fn handle_connection(
         return Err(AnyTlsError::AuthenticationFailed);
     }
     // Drain the auth padding so the session reader starts at the first frame.
-    let mut padding_len_bytes = [0u8; 2];
-    tokio::io::AsyncReadExt::read_exact(&mut tls_stream, &mut padding_len_bytes).await?;
-    let padding_len = u16::from_be_bytes(padding_len_bytes) as usize;
+    // `read_auth_prefix` already consumed the 2-byte padding length, so read it
+    // back from the prefix instead of reading it again from the stream.
+    let padding_len = u16::from_be_bytes([
+        prefix[PASSWORD_DIGEST_SIZE],
+        prefix[PASSWORD_DIGEST_SIZE + 1],
+    ]) as usize;
     if padding_len > 0 {
         let mut padding_buf = vec![0u8; padding_len];
         tokio::io::AsyncReadExt::read_exact(&mut tls_stream, &mut padding_buf).await?;
