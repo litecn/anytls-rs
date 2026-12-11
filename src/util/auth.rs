@@ -64,29 +64,30 @@ pub async fn send_authentication<W: AsyncWriteExt + Unpin>(
     password_hash: &[u8; 32],
     padding_factory: &Arc<PaddingFactory>,
 ) -> Result<()> {
-    // Write SHA256(password)
-    writer.write_all(password_hash).await?;
-
     // Get padding0 length from padding scheme
     let padding_sizes = padding_factory.generate_record_payload_sizes(0);
     let padding_len = padding_sizes.first().copied().unwrap_or(0);
 
     // Ensure padding_len is non-negative
     let padding_len = if padding_len < 0 {
-        0
+        0u16
     } else {
         padding_len as u16
     };
 
-    // Write padding0_length
-    writer.write_all(&padding_len.to_be_bytes()).await?;
-
-    // Write padding0
+    // The whole auth header (SHA256(password) + padding0_length + padding0)
+    // MUST be written in a single write so it is emitted as one TLS record.
+    // The reference (sing-box) server reads the first record once and parses
+    // the entire header from it; splitting across records makes it hit EOF
+    // while reading the padding length and reject the connection.
+    let mut header = Vec::with_capacity(AUTH_HEADER_SIZE + padding_len as usize);
+    header.extend_from_slice(password_hash);
+    header.extend_from_slice(&padding_len.to_be_bytes());
     if padding_len > 0 {
-        let padding = vec![0u8; padding_len as usize];
-        writer.write_all(&padding).await?;
+        header.resize(header.len() + padding_len as usize, 0u8);
     }
 
+    writer.write_all(&header).await?;
     writer.flush().await?;
 
     Ok(())
@@ -138,6 +139,69 @@ mod tests {
             result.unwrap_err(),
             AnyTlsError::AuthenticationFailed
         ));
+    }
+
+    /// The reference (sing-box) server parses the whole auth header from the
+    /// *first* TLS record, so the client must emit it in a single write.
+    #[tokio::test]
+    async fn test_authentication_sent_in_single_write() {
+        use std::io;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
+        use tokio::io::AsyncWrite;
+
+        struct CountingWriter {
+            written: Vec<u8>,
+            write_calls: AtomicUsize,
+        }
+
+        impl AsyncWrite for CountingWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let this = self.get_mut();
+                this.write_calls.fetch_add(1, Ordering::SeqCst);
+                this.written.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let password_hash = hash_password("single-write-test");
+        let padding = PaddingFactory::default();
+        let expected_padding_len = padding
+            .generate_record_payload_sizes(0)
+            .first()
+            .copied()
+            .unwrap_or(0)
+            .max(0) as usize;
+
+        let mut writer = CountingWriter {
+            written: Vec::new(),
+            write_calls: AtomicUsize::new(0),
+        };
+        send_authentication(&mut writer, &password_hash, &padding)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            writer.write_calls.load(Ordering::SeqCst),
+            1,
+            "auth header must be emitted in a single write (one TLS record)"
+        );
+        assert_eq!(
+            writer.written.len(),
+            AUTH_HEADER_SIZE + expected_padding_len
+        );
+        assert_eq!(&writer.written[..32], &password_hash[..]);
     }
 
     #[tokio::test]
