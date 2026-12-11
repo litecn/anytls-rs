@@ -861,8 +861,18 @@ impl Session {
             stream_id,
             data.len()
         );
-        let frame = Frame::data(stream_id, data);
-        self.write_frame(frame).await
+        // The frame header's length field is 16-bit, so oversized writes
+        // must be split into multiple frames instead of being truncated.
+        if data.len() <= crate::protocol::MAX_FRAME_PAYLOAD_SIZE {
+            let frame = Frame::data(stream_id, data);
+            self.write_frame(frame).await
+        } else {
+            for chunk in data.chunks(crate::protocol::MAX_FRAME_PAYLOAD_SIZE) {
+                let frame = Frame::data(stream_id, Bytes::copy_from_slice(chunk));
+                self.write_frame(frame).await?;
+            }
+            Ok(())
+        }
     }
 
     /// Write a control frame to connection
@@ -1726,5 +1736,68 @@ mod tests {
         client_session.close().await.unwrap();
         assert!(client_session.streams.read().await.is_empty());
         assert!(client_session.stream_receive_tx.read().await.is_empty());
+    }
+
+    /// `write_data_frame` must split payloads larger than the 16-bit frame
+    /// length field into multiple Push frames instead of truncating (which
+    /// would desync the whole frame stream).
+    #[tokio::test]
+    async fn test_write_data_frame_chunks_oversized_payload() {
+        let _ = tracing_subscriber::fmt::try_init();
+
+        let (client_stream, peer_stream) = create_connected_streams();
+        let (_client_read, client_write) = tokio::io::split(client_stream);
+        let (mut peer_read, _peer_write) = tokio::io::split(peer_stream);
+
+        let padding = create_test_padding();
+        let client_session = Arc::new(Session::new_client(
+            tokio::io::empty(),
+            client_write,
+            padding,
+            None,
+        ));
+
+        let payload = Bytes::from((0..70000u32).map(|i| (i % 251) as u8).collect::<Vec<u8>>());
+        let expected: Vec<u8> = payload.to_vec();
+        let expected_in_reader = expected.clone();
+
+        let writer = {
+            let s = client_session.clone();
+            let p = payload.clone();
+            tokio::spawn(async move { s.write_data_frame(7, p).await })
+        };
+
+        // Decode frames from the peer side until the full payload arrives.
+        // Waste/padding frames are expected and ignored.
+        let reader = tokio::spawn(async move {
+            let mut codec = FrameCodec;
+            let mut buf = BytesMut::new();
+            let mut push_sizes = Vec::new();
+            let mut received = Vec::new();
+            while received.len() < expected_in_reader.len() {
+                let n = peer_read.read_buf(&mut buf).await.unwrap();
+                assert!(n > 0, "peer stream closed early");
+                while let Some(frame) = codec.decode(&mut buf).unwrap() {
+                    if frame.cmd == Command::Push {
+                        assert_eq!(frame.stream_id, 7);
+                        push_sizes.push(frame.data.len());
+                        received.extend_from_slice(&frame.data);
+                    }
+                }
+            }
+            (push_sizes, received)
+        });
+
+        let (write_res, (push_sizes, received)) = time::timeout(Duration::from_secs(10), async {
+            let w = writer.await.unwrap();
+            let r = reader.await.unwrap();
+            (w, r)
+        })
+        .await
+        .expect("chunked write deadlocked");
+        write_res.unwrap();
+
+        assert_eq!(received, expected);
+        assert_eq!(push_sizes, vec![65535, 70000 - 65535]);
     }
 }

@@ -2,6 +2,10 @@ use bytes::Bytes;
 
 /// Frame header size: 1 (cmd) + 4 (stream_id) + 2 (data_len) = 7 bytes
 pub const HEADER_OVERHEAD_SIZE: usize = 7;
+/// Maximum payload length encodable by the frame header's 16-bit length field.
+pub const MAX_FRAME_PAYLOAD_SIZE: usize = u16::MAX as usize;
+/// Cap payloads on non-data commands to bound control-plane parsing and writes.
+pub const MAX_CONTROL_PAYLOAD_SIZE: usize = 4096;
 
 /// Command types for AnyTLS protocol frames
 #[repr(u8)]

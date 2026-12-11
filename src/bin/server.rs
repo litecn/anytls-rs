@@ -191,6 +191,14 @@ async fn main() -> Result<()> {
     let padding = if let Some(file_path) = padding_scheme_file {
         let scheme_bytes = std::fs::read(&file_path)
             .with_context(|| format!("Failed to read padding scheme file: {}", file_path))?;
+        // The scheme is pushed to clients in an UpdatePaddingScheme control
+        // frame, whose payload must fit the control-plane cap.
+        anyhow::ensure!(
+            scheme_bytes.len() <= anytls_rs::protocol::MAX_CONTROL_PAYLOAD_SIZE,
+            "padding scheme file is {} bytes, exceeds the {} byte control payload limit",
+            scheme_bytes.len(),
+            anytls_rs::protocol::MAX_CONTROL_PAYLOAD_SIZE
+        );
         let factory = PaddingFactory::new(&scheme_bytes)
             .map_err(|e| anyhow::anyhow!("Failed to parse padding scheme: {}", e))?;
         info!("[Server] Loaded padding scheme from: {}", file_path);
@@ -269,8 +277,8 @@ async fn main() -> Result<()> {
         Server::new_with_reloadable_tls(&password, tls_acceptor_ref, padding, server_settings);
 
     if let Some(url) = forward_target.as_deref() {
-        let target = ForwardTarget::parse(url)
-            .map_err(|e| anyhow::anyhow!("Invalid --forward URL: {e}"))?;
+        let target =
+            ForwardTarget::parse(url).map_err(|e| anyhow::anyhow!("Invalid --forward URL: {e}"))?;
         info!(
             "[Server] Unauthenticated connections will be forwarded to {}://{}:{}",
             if target.https { "https" } else { "http" },

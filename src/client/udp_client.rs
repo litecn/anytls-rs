@@ -272,17 +272,12 @@ async fn read_udp_packet(reader: &mut crate::session::StreamReader) -> Result<Ve
         .await
         .map_err(AnyTlsError::Io)?;
 
+    // u16 can never exceed MAX_UDP_PACKET_SIZE (65535), so no size check
+    // is needed here.
     let len = u16::from_be_bytes(len_buf) as usize;
 
     if len == 0 {
         return Ok(Vec::new());
-    }
-
-    if len > MAX_UDP_PACKET_SIZE {
-        return Err(AnyTlsError::Protocol(format!(
-            "UDP packet too large: {} bytes",
-            len
-        )));
     }
 
     // Read the actual payload
