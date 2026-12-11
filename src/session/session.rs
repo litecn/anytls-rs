@@ -229,16 +229,12 @@ impl Session {
         }
         self.close_notify.notify_waiters();
 
-        // Close stream data receiver so process_stream_data exits
-        // Close all streams and notify pending waiters
-        {
-            let mut streams = self.streams.write().await;
-            let mut receive_map = self.stream_receive_tx.write().await;
-            for (stream_id, stream) in streams.drain() {
-                stream.close_with_error(AnyTlsError::SessionClosed).await;
-                stream.notify_synack(Err(AnyTlsError::SessionClosed)).await;
-                receive_map.remove(&stream_id);
-            }
+        // Close all streams and notify pending waiters. Removing the receive
+        // senders makes readers observe EOF once queued data has drained.
+        let streams = self.drain_streams().await;
+        for stream in streams {
+            stream.close_with_error(AnyTlsError::SessionClosed).await;
+            stream.notify_synack(Err(AnyTlsError::SessionClosed)).await;
         }
 
         // Attempt to shutdown writer gracefully
@@ -263,6 +259,45 @@ impl Session {
         }
 
         Ok(())
+    }
+
+    /// Remove every stream from both maps and return them.
+    ///
+    /// Lock ordering rule: whenever both `streams` and `stream_receive_tx`
+    /// need to be held at the same time, **always acquire `streams` first,
+    /// then `stream_receive_tx`**. All other code paths must follow the same
+    /// order to avoid ABBA deadlocks. Stream notification side effects are
+    /// performed by the caller *outside* the locks.
+    async fn drain_streams(&self) -> Vec<Arc<Stream>> {
+        let mut streams = self.streams.write().await;
+        let mut receive_map = self.stream_receive_tx.write().await;
+        receive_map.clear();
+        streams.drain().map(|(_, stream)| stream).collect()
+    }
+
+    /// Remove a single stream from both maps, following the lock ordering
+    /// rule documented on [`Session::drain_streams`].
+    async fn close_stream(&self, stream_id: u32) -> Option<Arc<Stream>> {
+        let mut streams = self.streams.write().await;
+        let mut receive_map = self.stream_receive_tx.write().await;
+        receive_map.remove(&stream_id);
+        streams.remove(&stream_id)
+    }
+
+    /// Register a freshly created stream in both maps, following the lock
+    /// ordering rule documented on [`Session::drain_streams`].
+    async fn register_stream(
+        &self,
+        stream_id: u32,
+        stream: &Arc<Stream>,
+        receive_tx: mpsc::UnboundedSender<Bytes>,
+    ) {
+        {
+            let mut streams = self.streams.write().await;
+            streams.insert(stream_id, stream.clone());
+        }
+        let mut receive_map = self.stream_receive_tx.write().await;
+        receive_map.insert(stream_id, receive_tx);
     }
 
     /// Start the receive loop (should be run in a tokio task)
@@ -516,15 +551,7 @@ impl Session {
 
                     let stream = Arc::new(stream);
 
-                    {
-                        let mut receive_map = self.stream_receive_tx.write().await;
-                        receive_map.insert(stream_id, receive_tx);
-                    }
-
-                    {
-                        let mut streams = self.streams.write().await;
-                        streams.insert(stream_id, stream.clone());
-                    }
+                    self.register_stream(stream_id, &stream, receive_tx).await;
 
                     tracing::trace!(
                         session_id = session_id,
@@ -618,10 +645,9 @@ impl Session {
                     "[Session] FIN received for stream {}, closing",
                     frame.stream_id
                 );
-                let mut streams = self.streams.write().await;
-                streams.remove(&frame.stream_id);
-                let mut receive_map = self.stream_receive_tx.write().await;
-                receive_map.remove(&frame.stream_id);
+                // Removing the receive sender lets the StreamReader drain any
+                // queued frames and then observe EOF.
+                self.close_stream(frame.stream_id).await;
             }
             Command::Settings => {
                 // Client settings (server side)
@@ -716,17 +742,17 @@ impl Session {
                     "Unknown alert".to_string()
                 };
                 tracing::error!("[Session] Received Alert frame (fatal): {}", alert_msg);
-                // Close all streams
-                let mut streams = self.streams.write().await;
-                for (stream_id, stream) in streams.drain() {
+                // Close all streams (also removes receive senders so readers
+                // observe EOF), notifying outside the locks.
+                let streams = self.drain_streams().await;
+                for stream in streams {
                     let error = AnyTlsError::Protocol(format!(
                         "Session closed due to alert: {}",
                         alert_msg
                     ));
                     stream.close_with_error(error).await;
-                    tracing::debug!("[Session] Closed stream {} due to alert", stream_id);
+                    tracing::debug!("[Session] Closed stream {} due to alert", stream.id());
                 }
-                drop(streams);
                 // Mark session as closed
                 self.is_closed
                     .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -805,17 +831,8 @@ impl Session {
 
         let stream = Arc::new(stream);
 
-        // Store the receive_tx for sending data to this stream
-        {
-            let mut receive_map = self.stream_receive_tx.write().await;
-            receive_map.insert(stream_id, receive_tx);
-        }
-
-        // Store the stream
-        {
-            let mut streams = self.streams.write().await;
-            streams.insert(stream_id, stream.clone());
-        }
+        // Store the stream and its receive sender (fixed lock order inside).
+        self.register_stream(stream_id, &stream, receive_tx).await;
 
         tracing::trace!("[Session] Stream {} stored in session", stream_id);
 
@@ -1574,5 +1591,140 @@ mod tests {
         assert!(!session2.is_closed());
 
         tracing::debug!("Bidirectional heartbeat test passed");
+    }
+
+    /// Regression test for the ABBA deadlock between `streams` and
+    /// `stream_receive_tx`: `open_stream` used to lock the maps in the
+    /// opposite order from FIN handling / `close()`. Concurrent execution
+    /// could permanently freeze the session.
+    #[tokio::test]
+    async fn test_concurrent_open_stream_and_fin_no_deadlock() {
+        let _ = tracing_subscriber::fmt::try_init();
+
+        let (client_stream, server_stream) = create_connected_streams();
+        let (client_read, client_write) = tokio::io::split(client_stream);
+        let (server_read, server_write) = tokio::io::split(server_stream);
+
+        let padding = create_test_padding();
+        let client_session = Arc::new(Session::new_client(
+            client_read,
+            client_write,
+            padding.clone(),
+            None,
+        ));
+        let server_session = Arc::new(Session::new_server(server_read, server_write, padding));
+
+        // Server side must consume frames so client writes never block.
+        let server_clone = server_session.clone();
+        tokio::spawn(async move {
+            let _ = server_clone.recv_loop().await;
+        });
+
+        const N: usize = 32;
+        let mut handles = Vec::new();
+
+        // Spawn tasks that open streams (lock order: streams -> receive_tx
+        // via register_stream) while other tasks close streams via FIN
+        // (receive_tx removal) and finally close the whole session.
+        for _ in 0..N {
+            let s = client_session.clone();
+            handles.push(tokio::spawn(async move {
+                let _ = s.open_stream().await;
+            }));
+        }
+        for i in 0..N {
+            let s = client_session.clone();
+            handles.push(tokio::spawn(async move {
+                let frame = Frame::control(Command::Fin, i as u32);
+                let _ = s.handle_frame(frame).await;
+            }));
+        }
+        let s = client_session.clone();
+        handles.push(tokio::spawn(async move {
+            s.close().await.ok();
+        }));
+
+        let result = time::timeout(Duration::from_secs(5), async {
+            for h in handles {
+                let _ = h.await;
+            }
+        })
+        .await;
+        assert!(
+            result.is_ok(),
+            "concurrent open_stream/Fin/close deadlocked (lock-order regression)"
+        );
+    }
+
+    /// A FIN frame must remove the stream from *both* the `streams` map and
+    /// the `stream_receive_tx` map, so readers observe EOF and no stale
+    /// entries leak.
+    #[tokio::test]
+    async fn test_fin_removes_stream_from_both_maps() {
+        let _ = tracing_subscriber::fmt::try_init();
+
+        let (client_stream, server_stream) = create_connected_streams();
+        let (_client_read, _client_write) = tokio::io::split(client_stream);
+        let (server_read, server_write) = tokio::io::split(server_stream);
+
+        let padding = create_test_padding();
+        let server_session = Arc::new(Session::new_server(server_read, server_write, padding));
+
+        // Simulate a client opening a stream on the server side.
+        let syn = Frame::control(Command::Syn, 42);
+        server_session.handle_frame(syn).await.unwrap();
+        assert!(server_session.streams.read().await.contains_key(&42));
+        assert!(
+            server_session
+                .stream_receive_tx
+                .read()
+                .await
+                .contains_key(&42)
+        );
+
+        // FIN must clean up both maps.
+        let fin = Frame::control(Command::Fin, 42);
+        server_session.handle_frame(fin).await.unwrap();
+        assert!(!server_session.streams.read().await.contains_key(&42));
+        assert!(
+            !server_session
+                .stream_receive_tx
+                .read()
+                .await
+                .contains_key(&42)
+        );
+    }
+
+    /// `close()` must also clear the `stream_receive_tx` map (it previously
+    /// only drained `streams`, leaving readers hanging without EOF).
+    #[tokio::test]
+    async fn test_close_clears_receive_map() {
+        let _ = tracing_subscriber::fmt::try_init();
+
+        let (client_stream, server_stream) = create_connected_streams();
+        let (client_read, client_write) = tokio::io::split(client_stream);
+        let (_server_read, _server_write) = tokio::io::split(server_stream);
+
+        let padding = create_test_padding();
+        let client_session = Arc::new(Session::new_client(
+            client_read,
+            client_write,
+            padding,
+            None,
+        ));
+
+        let (stream, _synack_rx) = client_session.open_stream().await.unwrap();
+        let id = stream.id();
+        assert!(
+            client_session
+                .stream_receive_tx
+                .read()
+                .await
+                .contains_key(&id)
+        );
+
+        client_session.close().await.unwrap();
+        assert!(client_session.streams.read().await.is_empty());
+        assert!(client_session.stream_receive_tx.read().await.is_empty());
     }
 }
