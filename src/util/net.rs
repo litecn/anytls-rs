@@ -105,18 +105,28 @@ mod tests {
     #[test]
     fn emfile_enfile_are_retryable() {
         // EMFILE (23) and ENFILE (24) share the same numbers on Linux/macOS.
-        assert!(is_retryable_accept_error(&std::io::Error::from_raw_os_error(23)));
-        assert!(is_retryable_accept_error(&std::io::Error::from_raw_os_error(24)));
+        assert!(is_retryable_accept_error(
+            &std::io::Error::from_raw_os_error(23)
+        ));
+        assert!(is_retryable_accept_error(
+            &std::io::Error::from_raw_os_error(24)
+        ));
         // ENOMEM (12).
-        assert!(is_retryable_accept_error(&std::io::Error::from_raw_os_error(12)));
+        assert!(is_retryable_accept_error(
+            &std::io::Error::from_raw_os_error(12)
+        ));
     }
 
     #[test]
     fn unrelated_errors_are_not_retryable() {
         // EINVAL
-        assert!(!is_retryable_accept_error(&std::io::Error::from_raw_os_error(22)));
+        assert!(!is_retryable_accept_error(
+            &std::io::Error::from_raw_os_error(22)
+        ));
         // ECONNABORTED maps via ErrorKind and is retryable; plain protocol errors are not.
-        assert!(!is_retryable_accept_error(&std::io::Error::from_raw_os_error(40)));
+        assert!(!is_retryable_accept_error(
+            &std::io::Error::from_raw_os_error(40)
+        ));
     }
 
     #[tokio::test(start_paused = true)]
@@ -145,5 +155,32 @@ mod tests {
         assert!(backoff > 0);
         crate::util::handle_accept_error("Test", &einval, &mut backoff).await;
         assert_eq!(backoff, 0);
+    }
+}
+
+/// Wait for both directions of a relay (spawned copy tasks) to finish.
+///
+/// When one direction ends, the sibling gets a grace period to drain — the
+/// peer's FIN may still be in flight — and is then cancelled. Without the
+/// grace cap, relays would hang forever against peers that never send FIN
+/// (pre-0.5.8 clients), leaking the task and the outbound connection.
+pub async fn join_relay_with_grace(
+    mut a: tokio::task::JoinHandle<()>,
+    mut b: tokio::task::JoinHandle<()>,
+    grace: std::time::Duration,
+) {
+    tokio::select! {
+        _ = &mut a => settle_sibling(&mut b, grace).await,
+        _ = &mut b => settle_sibling(&mut a, grace).await,
+    }
+}
+
+async fn settle_sibling(sibling: &mut tokio::task::JoinHandle<()>, grace: std::time::Duration) {
+    if tokio::time::timeout(grace, &mut *sibling).await.is_err() {
+        tracing::debug!(
+            "relay sibling did not finish within {:?}; cancelling",
+            grace
+        );
+        sibling.abort();
     }
 }

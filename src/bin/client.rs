@@ -96,10 +96,10 @@ async fn main() -> Result<()> {
                 println!(
                     "                              (if ADDRESS equals -l, SOCKS5+HTTP share one mixed listener)"
                 );
+                println!("  -m, --mixed ADDRESS     Enable mixed SOCKS5+HTTP listener on ADDRESS");
                 println!(
-                    "  -m, --mixed ADDRESS     Enable mixed SOCKS5+HTTP listener on ADDRESS"
+                    "                              (overrides -l; cannot be combined with -H)"
                 );
-                println!("                              (overrides -l; cannot be combined with -H)");
                 println!(
                     "  -I, --idle-session-check-interval SECS  Idle session check interval (default: 30)"
                 );
@@ -139,7 +139,9 @@ async fn main() -> Result<()> {
     // kept: mixed mode is implied when -H is given the same address as -l,
     // while a different -H address keeps the two listeners separate.
     if mixed_listen_addr.is_some() && http_listen_addr.is_some() {
-        return Err(anyhow!("-m/--mixed cannot be combined with -H/--http-listen"));
+        return Err(anyhow!(
+            "-m/--mixed cannot be combined with -H/--http-listen"
+        ));
     }
     let mixed_listen_addr = mixed_listen_addr.or_else(|| {
         http_listen_addr
@@ -249,7 +251,10 @@ fn same_listen_addr(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    match (a.parse::<std::net::SocketAddr>(), b.parse::<std::net::SocketAddr>()) {
+    match (
+        a.parse::<std::net::SocketAddr>(),
+        b.parse::<std::net::SocketAddr>(),
+    ) {
         (Ok(x), Ok(y)) => x == y,
         _ => false,
     }

@@ -3,6 +3,7 @@
 use crate::padding::PaddingFactory;
 use crate::protocol::{Command, Frame, FrameCodec};
 use crate::session::Stream;
+use crate::session::stream::StreamCommand;
 use crate::util::{AnyTlsError, Result, StringMap};
 use bytes::{Bytes, BytesMut};
 use md5;
@@ -26,6 +27,9 @@ use tokio_util::codec::Decoder;
 type NewStreamCallback =
     Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<Arc<Stream>>>>>;
 
+/// Item flowing through the per-session bounded stream->wire queue.
+pub type StreamQueueItem = (u32, StreamCommand);
+
 #[derive(Clone)]
 pub struct SessionHeartbeatConfig {
     pub interval: Duration,
@@ -39,7 +43,7 @@ struct HeartbeatState {
 }
 
 /// Session manages multiple streams over a single TLS connection
-type StreamDataReceiver = mpsc::Receiver<(u32, Bytes)>;
+type StreamDataReceiver = mpsc::Receiver<StreamQueueItem>;
 
 pub struct Session {
     id: u64,
@@ -52,11 +56,15 @@ pub struct Session {
     stream_id: Arc<std::sync::atomic::AtomicU32>,
 
     // Channel for receiving data from streams (bounded; producers apply backpressure)
-    stream_data_tx: PollSender<(u32, Bytes)>,
+    stream_data_tx: PollSender<StreamQueueItem>,
     stream_data_rx: Arc<tokio::sync::Mutex<Option<StreamDataReceiver>>>,
 
     // Channel for sending data to streams (stream_id -> sender)
     stream_receive_tx: Arc<RwLock<HashMap<u32, mpsc::UnboundedSender<Bytes>>>>,
+
+    // Number of live streams (both maps). Used by the client session pool to
+    // decide when a session is safe to reuse or expire.
+    active_streams: Arc<std::sync::atomic::AtomicUsize>,
 
     // Session state
     is_closed: Arc<std::sync::atomic::AtomicBool>,
@@ -122,7 +130,7 @@ impl Session {
         W: AsyncWrite + Send + Unpin + 'static,
     {
         let (stream_data_tx, stream_data_rx) =
-            mpsc::channel::<(u32, Bytes)>(STREAM_DATA_QUEUE_CAPACITY);
+            mpsc::channel::<StreamQueueItem>(STREAM_DATA_QUEUE_CAPACITY);
         let stream_data_tx = PollSender::new(stream_data_tx);
         let id = SESSION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let heartbeat_state = heartbeat.map(|cfg| {
@@ -142,6 +150,7 @@ impl Session {
             stream_data_tx,
             stream_data_rx: Arc::new(tokio::sync::Mutex::new(Some(stream_data_rx))),
             stream_receive_tx: Arc::new(RwLock::new(HashMap::new())),
+            active_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             is_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             padding: Arc::new(RwLock::new(padding)),
             is_client: true,
@@ -165,7 +174,7 @@ impl Session {
         W: AsyncWrite + Send + Unpin + 'static,
     {
         let (stream_data_tx, stream_data_rx) =
-            mpsc::channel::<(u32, Bytes)>(STREAM_DATA_QUEUE_CAPACITY);
+            mpsc::channel::<StreamQueueItem>(STREAM_DATA_QUEUE_CAPACITY);
         let stream_data_tx = PollSender::new(stream_data_tx);
         let id = SESSION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
@@ -178,6 +187,7 @@ impl Session {
             stream_data_tx,
             stream_data_rx: Arc::new(tokio::sync::Mutex::new(Some(stream_data_rx))),
             stream_receive_tx: Arc::new(RwLock::new(HashMap::new())),
+            active_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             is_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             padding: Arc::new(RwLock::new(padding)),
             is_client: false,
@@ -272,6 +282,8 @@ impl Session {
         let mut streams = self.streams.write().await;
         let mut receive_map = self.stream_receive_tx.write().await;
         receive_map.clear();
+        self.active_streams
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         streams.drain().map(|(_, stream)| stream).collect()
     }
 
@@ -281,7 +293,41 @@ impl Session {
         let mut streams = self.streams.write().await;
         let mut receive_map = self.stream_receive_tx.write().await;
         receive_map.remove(&stream_id);
-        streams.remove(&stream_id)
+        let removed = streams.remove(&stream_id);
+        if removed.is_some() {
+            self.active_streams
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        removed
+    }
+
+    /// Half-close the receive side of a stream: drop the receive sender so
+    /// readers observe EOF once queued data has drained, but keep the stream
+    /// itself registered — the peer may still receive data on this stream
+    /// until it sends its own FIN or the session closes.
+    async fn close_stream_receive(&self, stream_id: u32) {
+        let mut receive_map = self.stream_receive_tx.write().await;
+        receive_map.remove(&stream_id);
+    }
+
+    /// Remove a stream once both directions have finished (used by proxy
+    /// handlers after their forwarding tasks complete). No-op if the stream
+    /// is already gone.
+    pub async fn finish_stream(&self, stream_id: u32) {
+        if self.close_stream(stream_id).await.is_some() {
+            tracing::debug!(
+                session_id = self.id(),
+                stream_id,
+                "[Session] Stream finished and removed"
+            );
+        }
+    }
+
+    /// True while at least one stream is registered on this session.
+    pub fn has_active_streams(&self) -> bool {
+        self.active_streams
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
     }
 
     /// Register a freshly created stream in both maps, following the lock
@@ -294,7 +340,11 @@ impl Session {
     ) {
         {
             let mut streams = self.streams.write().await;
-            streams.insert(stream_id, stream.clone());
+            let existed = streams.insert(stream_id, stream.clone()).is_some();
+            if !existed {
+                self.active_streams
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         let mut receive_map = self.stream_receive_tx.write().await;
         receive_map.insert(stream_id, receive_tx);
@@ -645,9 +695,12 @@ impl Session {
                     "[Session] FIN received for stream {}, closing",
                     frame.stream_id
                 );
-                // Removing the receive sender lets the StreamReader drain any
-                // queued frames and then observe EOF.
-                self.close_stream(frame.stream_id).await;
+                // Half-close (matching the reference implementation): drop
+                // the receive sender so readers drain queued data and then
+                // observe EOF, but keep the stream registered — our write
+                // side stays usable until we send our own FIN or the session
+                // closes.
+                self.close_stream_receive(frame.stream_id).await;
             }
             Command::Settings => {
                 // Client settings (server side)
@@ -1310,7 +1363,7 @@ impl Session {
             };
 
             match result {
-                Some((stream_id, data)) => {
+                Some((stream_id, cmd)) => {
                     if self.is_closed() {
                         tracing::debug!(
                             session_id = session_id,
@@ -1319,35 +1372,59 @@ impl Session {
                         );
                         break;
                     }
-                    let data_len = data.len();
-                    tracing::debug!(
-                        session_id = session_id,
-                        "[Session] process_stream_data: Received {} bytes from stream {} (iteration {})",
-                        data_len,
-                        stream_id,
-                        iteration
-                    );
-                    // Send data frame
-                    let write_result = self.write_data_frame(stream_id, data).await;
-                    match write_result {
-                        Ok(_) => {
-                            total_bytes_out += data_len;
+                    match cmd {
+                        StreamCommand::Data(data) => {
+                            let data_len = data.len();
                             tracing::debug!(
                                 session_id = session_id,
-                                "[Session] process_stream_data: Successfully wrote data frame for stream {} (iteration {})",
+                                "[Session] process_stream_data: Received {} bytes from stream {} (iteration {})",
+                                data_len,
                                 stream_id,
                                 iteration
                             );
+                            // Send data frame
+                            let write_result = self.write_data_frame(stream_id, data).await;
+                            match write_result {
+                                Ok(_) => {
+                                    total_bytes_out += data_len;
+                                    tracing::debug!(
+                                        session_id = session_id,
+                                        "[Session] process_stream_data: Successfully wrote data frame for stream {} (iteration {})",
+                                        stream_id,
+                                        iteration
+                                    );
+                                }
+                                Err(e) => {
+                                    tracing::error!(
+                                        session_id = session_id,
+                                        "[Session] process_stream_data: Failed to write data frame for stream {}: {} (iteration {})",
+                                        stream_id,
+                                        e,
+                                        iteration
+                                    );
+                                    return Err(e);
+                                }
+                            }
                         }
-                        Err(e) => {
-                            tracing::error!(
+                        StreamCommand::Fin => {
+                            // Notify the peer that our write side is done.
+                            tracing::debug!(
                                 session_id = session_id,
-                                "[Session] process_stream_data: Failed to write data frame for stream {}: {} (iteration {})",
+                                "[Session] process_stream_data: Writing FIN frame for stream {} (iteration {})",
                                 stream_id,
-                                e,
                                 iteration
                             );
-                            return Err(e);
+                            let frame = Frame::control(Command::Fin, stream_id);
+                            if let Err(e) = self.write_frame(frame).await {
+                                tracing::error!(
+                                    session_id = session_id,
+                                    "[Session] process_stream_data: Failed to write FIN frame for stream {}: {} (iteration {})",
+                                    stream_id,
+                                    e,
+                                    iteration
+                                );
+                                return Err(e);
+                            }
                         }
                     }
                 }
@@ -1409,6 +1486,70 @@ mod tests {
     fn create_test_padding() -> Arc<PaddingFactory> {
         use crate::padding::DEFAULT_PADDING_SCHEME;
         Arc::new(PaddingFactory::new(DEFAULT_PADDING_SCHEME.as_bytes()).unwrap())
+    }
+
+    /// End-to-end: `shutdown()` on a client stream must emit a wire FIN that
+    /// the peer's recv_loop applies as a half-close (receive sender removed,
+    /// stream kept).
+    #[tokio::test]
+    async fn test_shutdown_emits_wire_fin_half_close() {
+        let _ = tracing_subscriber::fmt::try_init();
+
+        let (client_stream, server_stream) = create_connected_streams();
+        let (client_read, client_write) = tokio::io::split(client_stream);
+        let (server_read, server_write) = tokio::io::split(server_stream);
+
+        let padding = create_test_padding();
+        let client_session = Arc::new(Session::new_client(
+            client_read,
+            client_write,
+            padding.clone(),
+            None,
+        ));
+        let server_session = Arc::new(Session::new_server(server_read, server_write, padding));
+
+        // Server consumes frames.
+        let server_clone = server_session.clone();
+        tokio::spawn(async move {
+            let _ = server_clone.recv_loop().await;
+        });
+        // Client drains the stream->wire queue.
+        let client_clone = client_session.clone();
+        tokio::spawn(async move {
+            let _ = client_clone.process_stream_data().await;
+        });
+
+        let (stream, synack_rx) = client_session.open_stream().await.unwrap();
+        let id = stream.id();
+        // Consume the server-side stream created by the SYN.
+        let _ = synack_rx;
+
+        // Write data, then half-close.
+        stream.send_data(Bytes::from("last words")).await.unwrap();
+        stream.send_fin().await.unwrap();
+
+        // Wait for the SYN to register the stream server-side, then poll
+        // until the FIN frame reaches the server side.
+        let mut got_fin = false;
+        for _ in 0..200 {
+            let registered = server_session.streams.read().await.contains_key(&id);
+            if registered
+                && !server_session
+                    .stream_receive_tx
+                    .read()
+                    .await
+                    .contains_key(&id)
+            {
+                got_fin = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(got_fin, "peer must apply FIN (receive sender removed)");
+        assert!(
+            server_session.streams.read().await.contains_key(&id),
+            "peer must keep the stream registered (half-close)"
+        );
     }
 
     #[tokio::test]
@@ -1666,11 +1807,12 @@ mod tests {
         );
     }
 
-    /// A FIN frame must remove the stream from *both* the `streams` map and
-    /// the `stream_receive_tx` map, so readers observe EOF and no stale
-    /// entries leak.
+    /// A FIN frame half-closes the stream: it must remove the
+    /// `stream_receive_tx` sender (readers observe EOF) while *keeping* the
+    /// stream registered, matching the reference implementation's half-close
+    /// semantics.
     #[tokio::test]
-    async fn test_fin_removes_stream_from_both_maps() {
+    async fn test_fin_half_closes_receive_side() {
         let _ = tracing_subscriber::fmt::try_init();
 
         let (client_stream, server_stream) = create_connected_streams();
@@ -1692,17 +1834,27 @@ mod tests {
                 .contains_key(&42)
         );
 
-        // FIN must clean up both maps.
+        // FIN must drop the receive sender but keep the stream registered.
         let fin = Frame::control(Command::Fin, 42);
         server_session.handle_frame(fin).await.unwrap();
-        assert!(!server_session.streams.read().await.contains_key(&42));
+        assert!(
+            server_session.streams.read().await.contains_key(&42),
+            "FIN must not remove the stream (half-close keeps the write side)"
+        );
         assert!(
             !server_session
                 .stream_receive_tx
                 .read()
                 .await
-                .contains_key(&42)
+                .contains_key(&42),
+            "FIN must remove the receive sender so readers observe EOF"
         );
+
+        // finish_stream (both directions done) removes it from both maps and
+        // decrements the active counter.
+        server_session.finish_stream(42).await;
+        assert!(!server_session.streams.read().await.contains_key(&42));
+        assert!(!server_session.has_active_streams());
     }
 
     /// `close()` must also clear the `stream_receive_tx` map (it previously

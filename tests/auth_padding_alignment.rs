@@ -93,9 +93,7 @@ async fn roundtrip_with_client_padding(client_scheme: &[u8]) -> Result<()> {
     let client_clone = Arc::clone(&client);
     let socks_addr = config.client_listen.clone();
     let socks_task = tokio::spawn(async move {
-        if let Err(e) =
-            anytls_rs::client::start_socks5_server(&socks_addr, client_clone).await
-        {
+        if let Err(e) = anytls_rs::client::start_socks5_server(&socks_addr, client_clone).await {
             tracing::error!("[Test] SOCKS5 error: {}", e);
         }
     });

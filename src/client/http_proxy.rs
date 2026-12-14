@@ -122,30 +122,42 @@ pub(crate) async fn handle_http_proxy_connection(
                 break;
             }
         }
+        // Proxy->client direction ended: propagate EOF to the local client.
+        let _ = client_write.shutdown().await;
     });
 
-    let to_proxy = tokio::spawn(async move {
-        let mut buf = vec![0u8; 8192];
-        loop {
-            let n = match client_read.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => {
-                    tracing::error!("[HTTP] Client read error: {}", e);
+    let to_proxy = {
+        let stream_for_fin = Arc::clone(&proxy_stream);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 8192];
+            loop {
+                let n = match client_read.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) => {
+                        tracing::error!("[HTTP] Client read error: {}", e);
+                        break;
+                    }
+                };
+                if let Err(e) = session_for_write
+                    .write_data_frame(stream_id, Bytes::from(buf[..n].to_vec()))
+                    .await
+                {
+                    tracing::error!("[HTTP] Failed to send to proxy stream: {}", e);
                     break;
                 }
-            };
-            if let Err(e) = session_for_write
-                .write_data_frame(stream_id, Bytes::from(buf[..n].to_vec()))
-                .await
-            {
-                tracing::error!("[HTTP] Failed to send to proxy stream: {}", e);
-                break;
             }
-        }
-    });
+            // Client->proxy direction ended: half-close so the server sees FIN.
+            let _ = stream_for_fin.send_fin().await;
+        })
+    };
 
-    let _ = tokio::join!(to_client, to_proxy);
+    crate::util::join_relay_with_grace(to_client, to_proxy, std::time::Duration::from_secs(30))
+        .await;
+
+    // Deregister the stream and pool the session for reuse.
+    session.finish_stream(stream_id).await;
+    client.release_session(session).await;
 
     tracing::debug!(
         "[HTTP] Connection to {}:{} closed (stream {})",

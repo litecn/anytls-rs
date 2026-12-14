@@ -396,9 +396,8 @@ async fn read_socks_addr(stream: &mut TcpStream) -> Result<SocketAddr> {
             stream.read_exact(&mut len).await?;
             let mut domain = vec![0u8; len[0] as usize];
             stream.read_exact(&mut domain).await?;
-            let domain = String::from_utf8(domain).map_err(|e| {
-                AnyTlsError::Protocol(format!("invalid domain from proxy: {e}"))
-            })?;
+            let domain = String::from_utf8(domain)
+                .map_err(|e| AnyTlsError::Protocol(format!("invalid domain from proxy: {e}")))?;
             let mut port_buf = [0u8; 2];
             stream.read_exact(&mut port_buf).await?;
             let port = u16::from_be_bytes(port_buf);
@@ -439,9 +438,7 @@ async fn skip_socks_addr(stream: &mut TcpStream) -> Result<()> {
 /// Parse the RFC 1928 UDP request header, returning (source, payload).
 fn decode_udp_header(packet: &[u8]) -> Result<(SocketAddr, &[u8])> {
     if packet.len() < 4 {
-        return Err(AnyTlsError::Protocol(
-            "SOCKS5 UDP packet too short".into(),
-        ));
+        return Err(AnyTlsError::Protocol("SOCKS5 UDP packet too short".into()));
     }
     // packet[0..2] = RSV, packet[2] = FRAG (fragmentation is not supported).
     if packet[2] != 0 {
@@ -457,7 +454,10 @@ fn decode_udp_header(packet: &[u8]) -> Result<(SocketAddr, &[u8])> {
                     "SOCKS5 UDP IPv4 packet too short".into(),
                 ));
             }
-            (IpAddr::V4(Ipv4Addr::from([packet[4], packet[5], packet[6], packet[7]])), 4usize)
+            (
+                IpAddr::V4(Ipv4Addr::from([packet[4], packet[5], packet[6], packet[7]])),
+                4usize,
+            )
         }
         ATYP_IPV6 => {
             if packet.len() < 22 {
@@ -466,7 +466,9 @@ fn decode_udp_header(packet: &[u8]) -> Result<(SocketAddr, &[u8])> {
                 ));
             }
             (
-                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[4..20]).expect("length checked"))),
+                IpAddr::V6(Ipv6Addr::from(
+                    <[u8; 16]>::try_from(&packet[4..20]).expect("length checked"),
+                )),
                 16usize,
             )
         }
@@ -695,7 +697,9 @@ mod tests {
             let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let relay_addr = relay.local_addr().unwrap();
             let mut reply = vec![0x05, 0x00, 0x00, ATYP_IPV4];
-            let IpAddr::V4(relay_ip) = relay_addr.ip() else { unreachable!() };
+            let IpAddr::V4(relay_ip) = relay_addr.ip() else {
+                unreachable!()
+            };
             reply.extend_from_slice(&relay_ip.octets());
             reply.extend_from_slice(&relay_addr.port().to_be_bytes());
             conn.write_all(&reply).await.unwrap();
@@ -710,14 +714,13 @@ mod tests {
                     let port = u16::from_be_bytes([buf[8], buf[9]]);
                     SocketAddr::new(ip, port)
                 };
-                relay
-                    .send_to(&buf[header_len..n], target_sa)
-                    .await
-                    .unwrap();
+                relay.send_to(&buf[header_len..n], target_sa).await.unwrap();
                 let (m, src) = relay.recv_from(&mut buf[header_len..]).await.unwrap();
                 // Re-frame reply with the original target as source.
                 let mut out = vec![0x00, 0x00, 0x00, ATYP_IPV4];
-                let IpAddr::V4(src_ip) = src.ip() else { unreachable!() };
+                let IpAddr::V4(src_ip) = src.ip() else {
+                    unreachable!()
+                };
                 out.extend_from_slice(&src_ip.octets());
                 out.extend_from_slice(&src.port().to_be_bytes());
                 out.extend_from_slice(&buf[header_len..header_len + m]);
@@ -727,10 +730,7 @@ mod tests {
 
         let proxy = OutboundProxy::parse(&format!("socks5://{proxy_addr}")).unwrap();
         let associate = proxy.udp_associate().await.unwrap();
-        associate
-            .send_to(b"hello-udp", target_addr)
-            .await
-            .unwrap();
+        associate.send_to(b"hello-udp", target_addr).await.unwrap();
         let mut buf = [0u8; 64];
         let (n, src) = associate.recv_from(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"hello-udp");

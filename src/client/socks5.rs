@@ -167,6 +167,7 @@ pub(crate) async fn handle_socks5_connection(
     // ===== 新实现：不再需要 Arc<Mutex<>> 包装！=====
     // 直接克隆 Arc<Stream> 用于两个任务
     let proxy_stream_read = Arc::clone(&proxy_stream);
+    let proxy_stream_for_fin = Arc::clone(&proxy_stream);
     let session_for_write: Arc<crate::session::Session> = Arc::clone(&session);
 
     tracing::debug!("[SOCKS5] Spawning Task1 and Task2 for stream {}", stream_id);
@@ -234,6 +235,9 @@ pub(crate) async fn handle_socks5_connection(
             stream_id,
             iteration
         );
+        // Proxy->client direction ended: propagate EOF to the local SOCKS5
+        // client so it stops waiting (previously it hung until timeout).
+        let _ = client_write.shutdown().await;
     });
 
     let task2 = tokio::spawn(async move {
@@ -326,20 +330,22 @@ pub(crate) async fn handle_socks5_connection(
             stream_id,
             iteration
         );
+        // Client->proxy direction ended: half-close our write side so the
+        // server sees FIN (previously never sent; streams leaked server-side).
+        let _ = proxy_stream_for_fin.send_fin().await;
     });
 
     tracing::debug!(
         "[SOCKS5] Tasks spawned, waiting for completion (stream {})",
         stream_id
     );
-    let (result1, result2) = tokio::join!(task1, task2);
+    crate::util::join_relay_with_grace(task1, task2, std::time::Duration::from_secs(30)).await;
     tracing::debug!("[SOCKS5] Both tasks completed for stream {}", stream_id);
-    if let Err(e) = result1 {
-        tracing::error!("[SOCKS5] Task1 error: {:?}", e);
-    }
-    if let Err(e) = result2 {
-        tracing::error!("[SOCKS5] Task2 error: {:?}", e);
-    }
+
+    // Deregister the stream and return the session to the pool when idle so
+    // subsequent connections can reuse this TLS session.
+    session.finish_stream(stream_id).await;
+    client.release_session(session).await;
 
     tracing::debug!(
         "[SOCKS5] Connection to {}:{} closed",

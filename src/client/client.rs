@@ -186,12 +186,16 @@ impl Client {
                 let error_msg = e.to_string();
                 let error = AnyTlsError::Protocol(error_msg.clone());
                 stream.close_with_error(error).await;
+                session.finish_stream(stream_id).await;
+                self.release_session(session).await;
                 Err(AnyTlsError::Protocol(error_msg))
             }
             Ok(Err(_)) => {
                 tracing::error!("[Client] SYNACK channel closed for stream {}", stream_id);
                 let error = AnyTlsError::Protocol("SYNACK channel closed".into());
                 stream.close_with_error(error).await;
+                session.finish_stream(stream_id).await;
+                self.release_session(session).await;
                 Err(AnyTlsError::Protocol("SYNACK channel closed".into()))
             }
             Err(_) => {
@@ -204,6 +208,8 @@ impl Client {
                     format!("SYNACK timeout after {}s", DEFAULT_SYNACK_TIMEOUT.as_secs());
                 let error = AnyTlsError::Protocol(error_msg.clone());
                 stream.close_with_error(error).await;
+                session.finish_stream(stream_id).await;
+                self.release_session(session).await;
                 Err(AnyTlsError::Protocol(error_msg))
             }
         }
@@ -326,11 +332,29 @@ impl Client {
         session.clone().start_client().await?;
         tracing::debug!("[Client] Client session started successfully");
 
-        // Store in pool
-        self.session_pool.add_idle_session(session.clone()).await;
-        tracing::debug!("[Client] Session added to pool");
-
+        // NOTE: the session is intentionally NOT pooled here. It becomes
+        // reusable only after its streams finish (see `release_session`),
+        // which keeps "pooled" equivalent to "idle" and prevents the pool
+        // cleanup from ever expiring a session mid-transfer.
         Ok(session)
+    }
+
+    /// Return a session to the pool after its proxy stream has finished.
+    ///
+    /// Sessions that died or still carry other streams are dropped instead
+    /// (a still-usable session will be pooled by whoever owns its last
+    /// stream; a dead one is simply abandoned).
+    pub async fn release_session(&self, session: Arc<Session>) {
+        if session.is_closed() || session.has_active_streams() {
+            tracing::debug!(
+                "[Client] Session {} not pooled on release (closed={}, active={})",
+                session.id(),
+                session.is_closed(),
+                session.has_active_streams()
+            );
+            return;
+        }
+        self.session_pool.add_idle_session(session).await;
     }
 
     /// Stop the background cleanup task in the session pool (primarily for tests)

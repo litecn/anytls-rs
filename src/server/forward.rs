@@ -25,9 +25,9 @@ pub struct ForwardTarget {
 impl ForwardTarget {
     /// Parse and validate an http:// or https:// URL without extra dependencies.
     pub fn parse(url: &str) -> Result<Self> {
-        let (scheme, rest) = url
-            .split_once("://")
-            .ok_or_else(|| AnyTlsError::Config(format!("forward URL must include a scheme: {url}")))?;
+        let (scheme, rest) = url.split_once("://").ok_or_else(|| {
+            AnyTlsError::Config(format!("forward URL must include a scheme: {url}"))
+        })?;
         let https = match scheme.to_ascii_lowercase().as_str() {
             "http" => false,
             "https" => true,
@@ -40,14 +40,17 @@ impl ForwardTarget {
         // Strip path/query/fragment; only authority is needed.
         let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
         // Strip userinfo if present.
-        let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+        let authority = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
         if authority.is_empty() {
             return Err(AnyTlsError::Config(format!(
                 "forward URL must include a host: {url}"
             )));
         }
-        let (host, port) = split_host_port(authority)
-            .ok_or_else(|| AnyTlsError::Config(format!("forward URL must include a host: {url}")))?;
+        let (host, port) = split_host_port(authority).ok_or_else(|| {
+            AnyTlsError::Config(format!("forward URL must include a host: {url}"))
+        })?;
         let port = match port {
             Some(port) => port,
             None if https => 443,
@@ -179,13 +182,16 @@ fn rustls_server_name(host: &str) -> Result<tokio_rustls::rustls::pki_types::Ser
             ip.into(),
         ));
     }
-    tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_string())
-        .map_err(|_| AnyTlsError::Config(format!("forward URL host is not a valid DNS name: {host}")))
+    tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| {
+        AnyTlsError::Config(format!("forward URL host is not a valid DNS name: {host}"))
+    })
 }
 
 /// Read the AnyTLS auth header (32-byte password digest + 2-byte padding length)
 /// from the stream, tolerating early EOF. Returns the bytes actually read.
-pub async fn read_auth_prefix<R: AsyncRead + Unpin>(reader: &mut R) -> std::io::Result<(Vec<u8>, usize)> {
+pub async fn read_auth_prefix<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<(Vec<u8>, usize)> {
     use crate::util::AUTH_HEADER_SIZE;
     let mut data = vec![0u8; AUTH_HEADER_SIZE];
     let mut read = 0usize;

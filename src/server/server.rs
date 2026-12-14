@@ -6,7 +6,7 @@ use crate::server::handler::{StreamHandler, TcpProxyHandler};
 use crate::server::outbound_proxy::OutboundProxy;
 use crate::session::Session;
 use crate::util::{
-    AnyTlsError, Result, StringMap, configure_tcp_stream, hash_password, PASSWORD_DIGEST_SIZE,
+    AnyTlsError, PASSWORD_DIGEST_SIZE, Result, StringMap, configure_tcp_stream, hash_password,
 };
 use std::sync::{Arc, RwLock};
 use tokio::net::TcpListener;
@@ -187,8 +187,8 @@ async fn handle_connection(
     // are replayed to the forward target).
     tracing::debug!("[Server] Authenticating client");
     let (prefix, prefix_len) = read_auth_prefix(&mut tls_stream).await?;
-    let authenticated = prefix_len == PASSWORD_DIGEST_SIZE + 2
-        && prefix[..PASSWORD_DIGEST_SIZE] == password_hash;
+    let authenticated =
+        prefix_len == PASSWORD_DIGEST_SIZE + 2 && prefix[..PASSWORD_DIGEST_SIZE] == password_hash;
     if !authenticated {
         if let Some(target) = forward_target.as_ref() {
             tracing::debug!(
@@ -202,7 +202,10 @@ async fn handle_connection(
             }
             return Ok(());
         }
-        tracing::debug!("[Server] Authentication failed for {}; no forward target", peer_addr);
+        tracing::debug!(
+            "[Server] Authentication failed for {}; no forward target",
+            peer_addr
+        );
         return Err(AnyTlsError::AuthenticationFailed);
     }
     // Drain the auth padding so the session reader starts at the first frame.
@@ -290,9 +293,16 @@ async fn handle_connection(
                 );
                 tokio::spawn(
                     async move {
-                        if let Err(e) = handler.handle_stream(stream_clone, session_clone).await {
+                        if let Err(e) = handler
+                            .handle_stream(stream_clone.clone(), session_clone.clone())
+                            .await
+                        {
                             tracing::error!("[Proxy] Handler error: {}", e);
                         }
+                        // Deregister the stream regardless of how the handler
+                        // ended (TCP relay, UDP association, or early error),
+                        // so the session can become idle again.
+                        session_clone.finish_stream(stream_clone.id()).await;
                     }
                     .instrument(stream_span),
                 );

@@ -59,20 +59,26 @@ async fn handle_mixed_connection(mut stream: TcpStream, client: Arc<Client>) -> 
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "unknown".to_string());
 
-    let protocol = match tokio::time::timeout(DETECT_TIMEOUT, detect_listener_protocol(&stream)).await
-    {
-        Ok(protocol) => protocol?,
-        Err(_) => {
-            tracing::debug!("[MIXED] Timed out detecting proxy protocol from {}", peer_addr);
-            let _ = stream.shutdown().await;
-            return Ok(());
-        }
-    };
+    let protocol =
+        match tokio::time::timeout(DETECT_TIMEOUT, detect_listener_protocol(&stream)).await {
+            Ok(protocol) => protocol?,
+            Err(_) => {
+                tracing::debug!(
+                    "[MIXED] Timed out detecting proxy protocol from {}",
+                    peer_addr
+                );
+                let _ = stream.shutdown().await;
+                return Ok(());
+            }
+        };
 
     let Some(protocol) = protocol else {
         let mut first_byte = [0u8; 1];
         match stream.peek(&mut first_byte).await {
-            Ok(0) => tracing::debug!("[MIXED] Peer closed before sending a request: {}", peer_addr),
+            Ok(0) => tracing::debug!(
+                "[MIXED] Peer closed before sending a request: {}",
+                peer_addr
+            ),
             Ok(_) => tracing::warn!(
                 "[MIXED] Unknown proxy protocol from {}, first byte: 0x{:02x}",
                 peer_addr,
@@ -90,7 +96,10 @@ async fn handle_mixed_connection(mut stream: TcpStream, client: Arc<Client>) -> 
             handle_socks5_connection(stream, client).await
         }
         ListenerProtocol::Socks4 => {
-            tracing::warn!("[MIXED] SOCKS4 is unsupported on the mixed listener: {}", peer_addr);
+            tracing::warn!(
+                "[MIXED] SOCKS4 is unsupported on the mixed listener: {}",
+                peer_addr
+            );
             let _ = stream.shutdown().await;
             Ok(())
         }
@@ -127,7 +136,9 @@ async fn detect_listener_protocol(stream: &TcpStream) -> std::io::Result<Option<
 
 fn is_http_request(bytes: &[u8]) -> bool {
     http_methods().iter().any(|method| {
-        bytes.get(..method.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(method))
+        bytes
+            .get(..method.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(method))
             && bytes.get(method.len()) == Some(&b' ')
     })
 }

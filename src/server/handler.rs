@@ -112,7 +112,6 @@ impl StreamHandler for TcpProxyHandler {
         })
     }
 }
-
 /// SOCKS5 address (similar to Go's M.Socksaddr)
 #[derive(Debug, Clone)]
 struct SocksAddr {
@@ -281,27 +280,28 @@ async fn proxy_tcp_connection_with_synack_internal(
         .as_ref()
         .map(|proxy| format!(" (via outbound proxy {proxy})"))
         .unwrap_or_default();
-    let connect_fut: std::pin::Pin<Box<dyn std::future::Future<Output = Result<TcpStream>> + Send>> =
-        if let Some(proxy) = outbound_proxy.as_ref() {
-            let host = destination.addr.clone();
-            let port = destination.port;
-            Box::pin(async move { proxy.tcp_connect(&host, port).await })
+    let connect_fut: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<TcpStream>> + Send>,
+    > = if let Some(proxy) = outbound_proxy.as_ref() {
+        let host = destination.addr.clone();
+        let port = destination.port;
+        Box::pin(async move { proxy.tcp_connect(&host, port).await })
+    } else {
+        let target_socket = if let Ok(ip) = destination.addr.parse::<IpAddr>() {
+            Ok(SocketAddr::new(ip, destination.port))
         } else {
-            let target_socket = if let Ok(ip) = destination.addr.parse::<IpAddr>() {
-                Ok(SocketAddr::new(ip, destination.port))
-            } else {
-                resolve_host_with_cache(&destination.addr, destination.port).await
-            }
-            .map_err(|err| {
-                tracing::error!(
-                    "[Proxy] DNS resolution failed for {}: {}",
-                    target_display,
-                    err
-                );
+            resolve_host_with_cache(&destination.addr, destination.port).await
+        }
+        .map_err(|err| {
+            tracing::error!(
+                "[Proxy] DNS resolution failed for {}: {}",
+                target_display,
                 err
-            })?;
-            Box::pin(async move { Ok(TcpStream::connect(target_socket).await?) })
-        };
+            );
+            err
+        })?;
+        Box::pin(async move { Ok(TcpStream::connect(target_socket).await?) })
+    };
 
     // Create outbound TCP connection with timeout
     // Default 15s timeout for DNS resolution + TCP handshake
@@ -410,6 +410,7 @@ async fn proxy_tcp_connection_data_forwarding(
         stream_id
     );
     let bytes_to_outbound_clone = Arc::clone(&bytes_to_outbound);
+    let stream_for_fin1 = Arc::clone(&stream);
     let task1 = tokio::spawn(async move {
         tracing::debug!("[Proxy-Task1] Task started for stream {}", stream_id);
 
@@ -474,6 +475,11 @@ async fn proxy_tcp_connection_data_forwarding(
             stream_id,
             iteration
         );
+        // Client->origin direction ended: half-close the outbound leg so the
+        // origin sees FIN (matters for protocols like SMTP/FTP), and tell the
+        // peer (wire FIN) that no more data flows in this direction.
+        let _ = outbound_write.shutdown().await;
+        let _ = stream_for_fin1.send_fin().await;
     });
 
     // Task 2: Outbound -> Stream（从 outbound 读取，写入 stream）
@@ -482,6 +488,7 @@ async fn proxy_tcp_connection_data_forwarding(
         stream_id
     );
     let bytes_to_client_clone = Arc::clone(&bytes_to_client);
+    let stream_for_fin2 = Arc::clone(&stream);
     let task2 = tokio::spawn(async move {
         tracing::debug!("[Proxy-Task2] Task started for stream {}", stream_id);
         let mut buf = vec![0u8; 8192];
@@ -543,14 +550,18 @@ async fn proxy_tcp_connection_data_forwarding(
             stream_id,
             iteration
         );
+        // Origin->client direction ended: tell the peer (wire FIN). The
+        // outbound socket is dropped when this task's half goes away.
+        let _ = stream_for_fin2.send_fin().await;
     });
 
-    // 等待两个任务完成
+    // 等待两个任务完成（一方结束后给对端 FIN 一个排空宽限期，防止旧版
+    // 客户端从不发 FIN 导致本任务永久挂起、出站连接泄漏）
     tracing::debug!(
         "[Proxy] Waiting for tasks to complete for stream {}",
         stream_id
     );
-    let _ = tokio::join!(task1, task2);
+    crate::util::join_relay_with_grace(task1, task2, Duration::from_secs(30)).await;
     let outbound_bytes = bytes_to_outbound.load(Ordering::Relaxed);
     let client_bytes = bytes_to_client.load(Ordering::Relaxed);
 

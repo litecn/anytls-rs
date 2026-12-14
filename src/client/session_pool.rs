@@ -177,6 +177,13 @@ impl SessionPool {
                 continue;
             }
 
+            // Never expire a session that is actively carrying streams —
+            // it may sit in the pool while a long transfer is in flight.
+            if pooled.session.has_active_streams() {
+                active_count += 1;
+                continue;
+            }
+
             // Keep sessions that haven't expired
             if idle_duration < self.config.idle_timeout {
                 active_count += 1;
@@ -263,6 +270,12 @@ impl SessionPool {
 
                     if pooled.session.is_closed() {
                         to_remove.push(*seq);
+                        continue;
+                    }
+
+                    // Never expire a session carrying active streams.
+                    if pooled.session.has_active_streams() {
+                        active_count += 1;
                         continue;
                     }
 
