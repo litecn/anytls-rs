@@ -223,7 +223,11 @@ async fn main() -> Result<()> {
     // CLI flag wins; otherwise fall back to the environment so systemd
     // units / containers can avoid putting the secret on the command line.
     let password = password
-        .or_else(|| std::env::var("ANYTLS_PASSWORD").ok().filter(|p| !p.is_empty()))
+        .or_else(|| {
+            std::env::var("ANYTLS_PASSWORD")
+                .ok()
+                .filter(|p| !p.is_empty())
+        })
         .context("Password is required (use -p, --password, or ANYTLS_PASSWORD)")?;
 
     // Load padding scheme if provided

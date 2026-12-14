@@ -1,31 +1,47 @@
 //! UDP over TCP proxy implementation
 //!
-//! Implements sing-box udp-over-tcp v2 protocol (Connect format)
+//! Implements sing-box udp-over-tcp v2 protocol, in both of its modes:
+//!
+//! * **Connect mode** (`isConnect=1`): the initial request carries the
+//!   target address; all subsequent packets are bare `Length + Payload`
+//!   frames. This is what sing-box / NekoBox use.
+//! * **Datagram mode** (`isConnect=0`): the initial request carries an
+//!   (unspecified) placeholder address; every packet is
+//!   `Address + Length + Payload` and replies are tagged with the source
+//!   address. This is what the ssrlive reference client uses.
 //!
 //! # Protocol Format
 //!
 //! ## Request (sent once at stream start):
 //! ```text
 //! | isConnect | ATYP | Address | Port |
-//! | u8 (=1)   | u8   | variable| u16be|
+//! | u8        | u8   | variable| u16be|
 //! ```
 //!
-//! ## Data packets (Connect format, isConnect=1):
+//! ## Data packets (Connect mode, isConnect=1):
 //! ```text
 //! | Length | Data     |
 //! | u16be  | variable |
 //! ```
 //!
+//! ## Data packets (Datagram mode, isConnect=0):
+//! ```text
+//! | ATYP | Address | Port | Length | Data |
+//! | u8   | variable| u16be| u16be  | var  |
+//! ```
+//!
 //! Reference: <https://github.com/SagerNet/sing-box/blob/dev-next/docs/configuration/shared/udp-over-tcp.md>
 
-use crate::server::outbound_proxy::{OutboundProxy, UdpOutbound, UdpTarget};
+use crate::server::outbound_proxy::{OutboundProxy, UdpOutbound, UdpTarget, encode_sockaddr_into};
 use crate::session::{Stream, StreamReader};
 use crate::util::{AnyTlsError, Result, resolve_host_with_cache};
 use bytes::{BufMut, Bytes, BytesMut};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use tokio::net::UdpSocket;
+use tokio::sync::Mutex;
 use tracing::{Instrument, field, info_span};
 
 const MAX_UDP_PACKET_SIZE: usize = 65535;
@@ -35,18 +51,18 @@ const MAX_UDP_PACKET_SIZE: usize = 65535;
 /// timeout (5 minutes).
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// UoT v2 framing mode, from the leading `isConnect` byte of the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UotMode {
+    /// Per-packet addressing (ssrlive reference client).
+    Datagram,
+    /// Single fixed target, bare payload frames (sing-box / NekoBox).
+    Connected,
+}
+
 /// Handle UDP over TCP stream
 ///
 /// Target address should be "sp.v2.udp-over-tcp.arpa"
-///
-/// # Protocol
-///
-/// sing-box udp-over-tcp v2:
-/// 1. First, read initial request containing target address (SOCKS5 format)
-/// 2. Then, each packet: Length (2 bytes BE) + Payload
-/// 3. Bidirectional forwarding between Stream and UDP socket
-///
-/// Reference: <https://github.com/SagerNet/sing-box/blob/dev-next/docs/configuration/shared/udp-over-tcp.md>
 pub async fn handle_udp_over_tcp(
     stream: Arc<Stream>,
     outbound_proxy: Option<Arc<OutboundProxy>>,
@@ -81,39 +97,54 @@ async fn handle_udp_over_tcp_inner(
     let reader = stream.reader();
     let mut reader_guard = reader.lock().await;
 
-    // Step 1: Read initial request (contains target address)
-    // Format: SOCKS5 address (ATYP + Address + Port)
-    let target = match read_initial_request(&mut reader_guard).await {
-        Ok(target) => target,
+    // Step 1: Read initial request (mode byte + SOCKS5 address).
+    let (mode, target) = match read_initial_request(&mut reader_guard).await {
+        Ok(v) => v,
         Err(e) => {
             tracing::error!("[UDP] Failed to read initial request: {}", e);
             return Err(e);
         }
     };
     udp_span.record("target", field::display(target.clone()));
+    tracing::debug!("[UDP] Target UDP address: {} (mode: {:?})", target, mode);
 
-    tracing::debug!("[UDP] Target UDP address: {}", target);
-
+    // reader_guard borrows `stream`, so hand the relays their own Arc clone.
+    let result = match mode {
+        UotMode::Connected => {
+            connect_mode_relay(
+                stream.clone(),
+                &mut reader_guard,
+                target,
+                outbound_proxy,
+                udp_span,
+            )
+            .await
+        }
+        UotMode::Datagram => {
+            datagram_mode_relay(stream.clone(), &mut reader_guard, outbound_proxy, udp_span).await
+        }
+    };
     drop(reader_guard);
+    result
+}
 
-    // Step 2: Create UDP outbound (direct socket, or relayed through the
-    // configured upstream SOCKS5 proxy). Domain resolution happens only for
-    // the direct leg: a proxied outbound hands the domain to the proxy
-    // unresolved, avoiding a local DNS leak.
-    let (udp_outbound, send_target) = if let Some(proxy) = outbound_proxy.as_ref() {
-        let associate = match proxy.udp_associate().await {
-            Ok(associate) => {
-                tracing::debug!("[UDP] Using SOCKS5 UDP relay via {proxy}");
-                associate
-            }
-            Err(e) => {
-                tracing::error!("[UDP] Failed to create SOCKS5 UDP association via {proxy}: {e}");
-                return Err(e);
-            }
-        };
-        (UdpOutbound::Proxied(associate), target)
+/// Create the UDP outbound for a fixed target: a connected direct socket,
+/// or one relayed through the configured upstream SOCKS5 proxy. Domain
+/// resolution happens only for the direct leg: a proxied outbound hands the
+/// domain to the proxy unresolved, avoiding a local DNS leak.
+async fn create_udp_outbound(
+    target: &UdpTarget,
+    outbound_proxy: Option<&Arc<OutboundProxy>>,
+) -> Result<(UdpOutbound, UdpTarget)> {
+    if let Some(proxy) = outbound_proxy {
+        let associate = proxy.udp_associate().await.map_err(|e| {
+            tracing::error!("[UDP] Failed to create SOCKS5 UDP association via {proxy}: {e}");
+            e
+        })?;
+        tracing::debug!("[UDP] Using SOCKS5 UDP relay via {proxy}");
+        Ok((UdpOutbound::Proxied(associate), target.clone()))
     } else {
-        let send_target = match &target {
+        let send_target = match target {
             UdpTarget::Ip(addr) => *addr,
             UdpTarget::Domain(host, port) => resolve_host_with_cache(host, *port).await?,
         };
@@ -123,38 +154,64 @@ async fn handle_udp_over_tcp_inner(
         // ICMP error reporting. (Binding a dual-stack v6 socket and
         // connecting it to a v4 peer is rejected with EINVAL on some
         // platforms, hence the per-family bind.)
-        let bind_addr: SocketAddr = if send_target.is_ipv4() {
-            "0.0.0.0:0".parse().expect("valid literal")
-        } else {
-            "[::]:0".parse().expect("valid literal")
-        };
-        let socket = tokio::net::UdpSocket::bind(bind_addr).await.map_err(|e| {
-            tracing::error!("[UDP] Failed to create UDP socket: {}", e);
-            AnyTlsError::Io(e)
-        })?;
+        let socket = bind_udp_socket_for(send_target).await?;
         socket.connect(send_target).await.map_err(|e| {
             tracing::error!("[UDP] Failed to connect UDP socket to {send_target}: {e}");
             AnyTlsError::Io(e)
         })?;
-        (UdpOutbound::Direct(socket), UdpTarget::Ip(send_target))
+        Ok((
+            UdpOutbound::Direct {
+                socket,
+                connected_to: Some(send_target),
+            },
+            UdpTarget::Ip(send_target),
+        ))
+    }
+}
+
+/// Bind an unconnected UDP socket in the family of `hint`.
+async fn bind_udp_socket_for(hint: SocketAddr) -> Result<UdpSocket> {
+    let bind_addr: SocketAddr = if hint.is_ipv4() {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
     };
+    UdpSocket::bind(bind_addr).await.map_err(|e| {
+        tracing::error!("[UDP] Failed to create UDP socket: {}", e);
+        AnyTlsError::Io(e)
+    })
+}
+
+/// Relay for Connect mode (sing-box semantics): one fixed target, bare
+/// `Length + Payload` frames in both directions.
+async fn connect_mode_relay(
+    stream: Arc<Stream>,
+    reader_guard: &mut tokio::sync::MutexGuard<'_, StreamReader>,
+    target: UdpTarget,
+    outbound_proxy: Option<Arc<OutboundProxy>>,
+    udp_span: &tracing::Span,
+) -> Result<()> {
+    let stream_id = stream.id();
+
+    // Create UDP outbound (direct socket, or relayed through the configured
+    // upstream SOCKS5 proxy).
+    let (udp_outbound, send_target) = create_udp_outbound(&target, outbound_proxy.as_ref()).await?;
 
     let local_addr = udp_outbound.local_addr()?;
     tracing::debug!("[UDP] Created UDP outbound on {}", local_addr);
     udp_span.record("local_udp", field::display(local_addr));
 
-    // Step 3: The SYNACK was already sent by the stream handler (v2 clients
-    // wait for it before sending the inner request). Start forwarding.
-
+    // The SYNACK was already sent by the stream handler (v2 clients wait for
+    // it before sending the inner request). Start forwarding.
     let packets_stream_to_udp = Arc::new(AtomicU64::new(0));
     let bytes_stream_to_udp = Arc::new(AtomicU64::new(0));
     let packets_udp_to_stream = Arc::new(AtomicU64::new(0));
     let bytes_udp_to_stream = Arc::new(AtomicU64::new(0));
 
-    // Step 4: Bidirectional forwarding.
     tokio::select! {
         result = stream_to_udp(
-            &stream,
+            stream_id,
+            reader_guard,
             &udp_outbound,
             &send_target,
             Arc::clone(&packets_stream_to_udp),
@@ -168,7 +225,6 @@ async fn handle_udp_over_tcp_inner(
         result = udp_to_stream(
             &stream,
             &udp_outbound,
-            &send_target,
             Arc::clone(&packets_udp_to_stream),
             Arc::clone(&bytes_udp_to_stream)
         ) => {
@@ -179,22 +235,105 @@ async fn handle_udp_over_tcp_inner(
         }
     }
 
-    let packets_out = packets_stream_to_udp.load(Ordering::Relaxed);
-    let bytes_out = bytes_stream_to_udp.load(Ordering::Relaxed);
-    let packets_in = packets_udp_to_stream.load(Ordering::Relaxed);
-    let bytes_in = bytes_udp_to_stream.load(Ordering::Relaxed);
-    udp_span.record("packets_out", packets_out);
-    udp_span.record("bytes_out", bytes_out);
-    udp_span.record("packets_in", packets_in);
-    udp_span.record("bytes_in", bytes_in);
+    record_udp_stats(
+        udp_span,
+        stream_id,
+        &packets_stream_to_udp,
+        &bytes_stream_to_udp,
+        &packets_udp_to_stream,
+        &bytes_udp_to_stream,
+    );
+    Ok(())
+}
+
+/// Relay for Datagram mode (ssrlive semantics): every frame carries its own
+/// destination address; replies are tagged with the source address. A single
+/// *unconnected* outbound multiplexes all peers (the destination/source
+/// travels inside the frames, and inside the SOCKS5 UDP header when proxied).
+async fn datagram_mode_relay(
+    stream: Arc<Stream>,
+    reader_guard: &mut tokio::sync::MutexGuard<'_, StreamReader>,
+    outbound_proxy: Option<Arc<OutboundProxy>>,
+    udp_span: &tracing::Span,
+) -> Result<()> {
+    let stream_id = stream.id();
+
+    // The outbound leg is created lazily by the first outbound packet: the
+    // socket family must match the first resolved destination (the initial
+    // request's placeholder address is unspecified and tells us nothing).
+    let outbound: Arc<Mutex<Option<Arc<UdpOutbound>>>> = Arc::new(Mutex::new(None));
+    if let Some(proxy) = outbound_proxy.as_ref() {
+        let associate = proxy.udp_associate().await.map_err(|e| {
+            tracing::error!("[UDP] Failed to create SOCKS5 UDP association via {proxy}: {e}");
+            e
+        })?;
+        tracing::debug!("[UDP] Using SOCKS5 UDP relay via {proxy} (datagram mode)");
+        let local = associate.local_addr()?;
+        udp_span.record("local_udp", field::display(local));
+        *outbound.lock().await = Some(Arc::new(UdpOutbound::Proxied(associate)));
+    }
+
+    let packets_stream_to_udp = Arc::new(AtomicU64::new(0));
+    let bytes_stream_to_udp = Arc::new(AtomicU64::new(0));
+    let packets_udp_to_stream = Arc::new(AtomicU64::new(0));
+    let bytes_udp_to_stream = Arc::new(AtomicU64::new(0));
+
+    tokio::select! {
+        result = datagram_stream_to_udp(
+            reader_guard,
+            &outbound,
+            outbound_proxy.as_ref(),
+            Arc::clone(&packets_stream_to_udp),
+            Arc::clone(&bytes_stream_to_udp)
+        ) => {
+            if let Err(e) = result {
+                tracing::error!("[UDP] Stream → UDP (datagram) error: {}", e);
+                return Err(e);
+            }
+        }
+        result = datagram_udp_to_stream(
+            &stream,
+            &outbound,
+            Arc::clone(&packets_udp_to_stream),
+            Arc::clone(&bytes_udp_to_stream)
+        ) => {
+            if let Err(e) = result {
+                tracing::error!("[UDP] UDP → Stream (datagram) error: {}", e);
+                return Err(e);
+            }
+        }
+    }
+
+    record_udp_stats(
+        udp_span,
+        stream_id,
+        &packets_stream_to_udp,
+        &bytes_stream_to_udp,
+        &packets_udp_to_stream,
+        &bytes_udp_to_stream,
+    );
+    Ok(())
+}
+
+fn record_udp_stats(
+    udp_span: &tracing::Span,
+    stream_id: u32,
+    packets_out: &AtomicU64,
+    bytes_out: &AtomicU64,
+    packets_in: &AtomicU64,
+    bytes_in: &AtomicU64,
+) {
+    udp_span.record("packets_out", packets_out.load(Ordering::Relaxed));
+    udp_span.record("bytes_out", bytes_out.load(Ordering::Relaxed));
+    udp_span.record("packets_in", packets_in.load(Ordering::Relaxed));
+    udp_span.record("bytes_in", bytes_in.load(Ordering::Relaxed));
 
     tracing::debug!(
         "[UDP] UDP over TCP proxy completed for stream {} (packets_out={}, packets_in={})",
         stream_id,
-        packets_out,
-        packets_in
+        packets_out.load(Ordering::Relaxed),
+        packets_in.load(Ordering::Relaxed)
     );
-    Ok(())
 }
 
 /// Read initial request from stream
@@ -205,9 +344,9 @@ async fn handle_udp_over_tcp_inner(
 /// | u8        | u8   | variable| u16be|
 /// ```
 ///
-/// Returns the target. Domains are intentionally left unresolved here — the
-/// caller resolves only when the outbound is direct.
-async fn read_initial_request(reader: &mut StreamReader) -> Result<UdpTarget> {
+/// Returns the framing mode and the target. Domains are intentionally left
+/// unresolved here — the caller resolves only when the outbound is direct.
+async fn read_initial_request(reader: &mut StreamReader) -> Result<(UotMode, UdpTarget)> {
     // Read isConnect (1 byte)
     let mut is_connect_buf = [0u8; 1];
     reader
@@ -215,18 +354,33 @@ async fn read_initial_request(reader: &mut StreamReader) -> Result<UdpTarget> {
         .await
         .map_err(AnyTlsError::Io)?;
 
-    let is_connect = is_connect_buf[0];
+    let mode = match is_connect_buf[0] {
+        1 => UotMode::Connected,
+        0 => UotMode::Datagram,
+        other => {
+            return Err(AnyTlsError::Protocol(format!(
+                "Unsupported UDP over TCP format: isConnect={}",
+                other
+            )));
+        }
+    };
 
-    if is_connect != 1 {
-        // We only support connect format (isConnect=1)
-        return Err(AnyTlsError::Protocol(format!(
-            "Unsupported UDP over TCP format: isConnect={}",
-            is_connect
-        )));
-    }
+    tracing::debug!(
+        "[UDP] Using {} format (isConnect={})",
+        if mode == UotMode::Connected {
+            "Connect"
+        } else {
+            "Datagram"
+        },
+        is_connect_buf[0]
+    );
 
-    tracing::debug!("[UDP] Using Connect format (isConnect=1)");
+    let target = read_socks_target(reader).await?;
+    Ok((mode, target))
+}
 
+/// Read a SOCKS5 address (ATYP + Address + Port) from the stream.
+async fn read_socks_target(reader: &mut StreamReader) -> Result<UdpTarget> {
     // Read ATYP (1 byte)
     let mut atyp_buf = [0u8; 1];
     reader
@@ -251,7 +405,7 @@ async fn read_initial_request(reader: &mut StreamReader) -> Result<UdpTarget> {
                 .await
                 .map_err(AnyTlsError::Io)?;
 
-            let ip = std::net::Ipv4Addr::from(ip_buf);
+            let ip = Ipv4Addr::from(ip_buf);
             let port = u16::from_be_bytes(port_buf);
 
             Ok(UdpTarget::Ip(SocketAddr::from((ip, port))))
@@ -270,7 +424,7 @@ async fn read_initial_request(reader: &mut StreamReader) -> Result<UdpTarget> {
                 .await
                 .map_err(AnyTlsError::Io)?;
 
-            let ip = std::net::Ipv6Addr::from(ip_buf);
+            let ip = Ipv6Addr::from(ip_buf);
             let port = u16::from_be_bytes(port_buf);
 
             Ok(UdpTarget::Ip(SocketAddr::from((ip, port))))
@@ -314,26 +468,23 @@ async fn read_initial_request(reader: &mut StreamReader) -> Result<UdpTarget> {
     }
 }
 
-/// Stream → UDP: Read packets from Stream, decode and send to UDP
+/// Stream → UDP (Connect mode): Read packets from Stream, send to UDP
 ///
 /// Protocol: Each packet is Length (2 bytes BE) + Payload
 /// The payload is pure UDP data (target address already known from initial request)
 async fn stream_to_udp(
-    stream: &Stream,
+    stream_id: u32,
+    reader_guard: &mut tokio::sync::MutexGuard<'_, StreamReader>,
     udp: &UdpOutbound,
     target: &UdpTarget,
     packets_counter: Arc<AtomicU64>,
     bytes_counter: Arc<AtomicU64>,
 ) -> Result<()> {
-    let stream_id = stream.id();
-    let reader = stream.reader();
-    let mut reader_guard = reader.lock().await;
-
     tracing::debug!("[UDP] Stream → UDP task started for stream {}", stream_id);
 
     loop {
         // Read one UDP packet (Length + Payload format)
-        let payload = match read_udp_packet(&mut reader_guard).await {
+        let payload = match read_udp_packet(reader_guard).await {
             Ok(Some(data)) => data,
             Ok(None) => {
                 tracing::debug!("[UDP] Stream closed (EOF), stopping Stream → UDP");
@@ -361,15 +512,90 @@ async fn stream_to_udp(
     Ok(())
 }
 
-/// UDP → Stream: Read from UDP, encode and send to Stream
+/// Stream → UDP (Datagram mode): each frame carries its own destination.
+async fn datagram_stream_to_udp(
+    reader_guard: &mut tokio::sync::MutexGuard<'_, StreamReader>,
+    outbound: &Arc<Mutex<Option<Arc<UdpOutbound>>>>,
+    outbound_proxy: Option<&Arc<OutboundProxy>>,
+    packets_counter: Arc<AtomicU64>,
+    bytes_counter: Arc<AtomicU64>,
+) -> Result<()> {
+    loop {
+        // Frame: ATYP + Address + Port + Length (2 BE) + Payload
+        // Clean EOF at a frame boundary ends the association quietly.
+        let target = match read_socks_target(reader_guard).await {
+            Ok(target) => target,
+            Err(AnyTlsError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                tracing::debug!("[UDP] Stream closed (EOF), stopping Stream → UDP (datagram)");
+                break;
+            }
+            Err(e) => {
+                tracing::error!("[UDP] Failed to read packet address from stream: {}", e);
+                return Err(e);
+            }
+        };
+        let payload = match read_udp_packet(reader_guard).await {
+            Ok(Some(data)) => data,
+            Ok(None) => {
+                tracing::debug!("[UDP] Stream closed (EOF), stopping Stream → UDP (datagram)");
+                break;
+            }
+            Err(e) => {
+                tracing::error!("[UDP] Failed to read UDP packet from stream: {}", e);
+                return Err(e);
+            }
+        };
+
+        // Resolve the send address: proxied outbounds hand the domain to the
+        // proxy unresolved (socks5h semantics); direct outbounds resolve
+        // locally.
+        let send_target = match &target {
+            UdpTarget::Domain(host, port) if outbound_proxy.is_none() => {
+                UdpTarget::Ip(resolve_host_with_cache(host, *port).await?)
+            }
+            other => other.clone(),
+        };
+
+        // Ensure the shared outbound exists (direct mode: created on first
+        // packet, in the family of the first resolved destination).
+        let udp = {
+            let mut guard = outbound.lock().await;
+            if guard.is_none() {
+                let hint = match &send_target {
+                    UdpTarget::Ip(addr) => *addr,
+                    UdpTarget::Domain(_, port) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, *port)),
+                };
+                let socket = bind_udp_socket_for(hint).await?;
+                tracing::debug!(
+                    "[UDP] Datagram mode outbound created on {}",
+                    socket.local_addr()?
+                );
+                *guard = Some(Arc::new(UdpOutbound::Direct {
+                    socket,
+                    connected_to: None,
+                }));
+            }
+            Arc::clone(guard.as_ref().expect("just populated"))
+        };
+
+        let sent = udp.send_to(&payload, &send_target).await?;
+
+        if sent != payload.len() {
+            tracing::warn!("[UDP] Partial UDP send: {} / {} bytes", sent, payload.len());
+        }
+        packets_counter.fetch_add(1, Ordering::Relaxed);
+        bytes_counter.fetch_add(sent as u64, Ordering::Relaxed);
+    }
+
+    Ok(())
+}
+
+/// UDP → Stream (Connect mode): Read from UDP, encode and send to Stream
 ///
 /// Protocol: Each packet is Length (2 bytes BE) + Payload
-/// The payload is pure UDP data (source address info might be embedded, but for simplicity
-/// we just send the data since the connection is already established)
 async fn udp_to_stream(
     stream: &Stream,
     udp: &UdpOutbound,
-    _target: &UdpTarget,
     packets_counter: Arc<AtomicU64>,
     bytes_counter: Arc<AtomicU64>,
 ) -> Result<()> {
@@ -403,12 +629,75 @@ async fn udp_to_stream(
         tracing::trace!("[UDP] UDP → Stream: {} bytes from {}", len, addr);
 
         // Encode: Length (2 bytes BE) + Payload
-        // Note: According to sing-box protocol, the payload is just the UDP data
-        // The source address info is not included in each packet (connection is established)
         let packet = encode_udp_packet_simple(&buf[..len])?;
 
         // Send to Stream using the send_data method (backpressure when queue full)
         if let Err(e) = stream.send_data(packet).await {
+            tracing::error!("[UDP] Failed to send to stream: {}", e);
+            return Err(AnyTlsError::Protocol("Channel send failed".into()));
+        }
+        packets_counter.fetch_add(1, Ordering::Relaxed);
+        bytes_counter.fetch_add(len as u64, Ordering::Relaxed);
+    }
+}
+
+/// UDP → Stream (Datagram mode): replies are tagged with their source
+/// address so the client can demultiplex them.
+async fn datagram_udp_to_stream(
+    stream: &Stream,
+    outbound: &Arc<Mutex<Option<Arc<UdpOutbound>>>>,
+    packets_counter: Arc<AtomicU64>,
+    bytes_counter: Arc<AtomicU64>,
+) -> Result<()> {
+    let stream_id = stream.id();
+
+    tracing::debug!(
+        "[UDP] UDP → Stream (datagram) task started for stream {}",
+        stream_id
+    );
+
+    let mut buf = vec![0u8; MAX_UDP_PACKET_SIZE];
+
+    loop {
+        // Wait until the outbound leg exists (created by the first
+        // outbound packet in direct mode). The Arc is cloned out of the
+        // lock so recv never holds it.
+        let udp = loop {
+            let guard = outbound.lock().await;
+            if let Some(udp) = guard.as_ref() {
+                break Arc::clone(udp);
+            }
+            drop(guard);
+            // If the sending leg already ended (stream EOF), stop waiting.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+
+        let received = match tokio::time::timeout(UDP_IDLE_TIMEOUT, udp.recv_from(&mut buf)).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(e)) => {
+                tracing::error!("[UDP] Failed to receive from UDP: {}", e);
+                return Err(e);
+            }
+            Err(_) => {
+                tracing::debug!(
+                    "[UDP] UDP leg idle for {}s, closing datagram association for stream {}",
+                    UDP_IDLE_TIMEOUT.as_secs(),
+                    stream_id
+                );
+                return Ok(());
+            }
+        };
+        let (len, addr) = received;
+
+        tracing::trace!("[UDP] UDP → Stream (datagram): {} bytes from {}", len, addr);
+
+        // Encode: Source addr + Length (2 bytes BE) + Payload
+        let mut packet = Vec::with_capacity(20 + len);
+        encode_sockaddr_into(&mut packet, addr);
+        packet.extend_from_slice(&(len as u16).to_be_bytes());
+        packet.extend_from_slice(&buf[..len]);
+
+        if let Err(e) = stream.send_data(Bytes::from(packet)).await {
             tracing::error!("[UDP] Failed to send to stream: {}", e);
             return Err(AnyTlsError::Protocol("Channel send failed".into()));
         }
@@ -450,7 +739,7 @@ async fn read_udp_packet(reader: &mut StreamReader) -> Result<Option<Vec<u8>>> {
     Ok(Some(data))
 }
 
-/// Encode UDP packet (simple format)
+/// Encode UDP packet (Connect mode)
 ///
 /// Format (sing-box v2 after initial request):
 /// | Length (2 bytes BE) | Payload |

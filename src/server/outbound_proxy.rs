@@ -352,28 +352,40 @@ impl Socks5UdpAssociate {
     }
 }
 
-/// Outbound UDP leg: a plain (connected) socket, or one relayed through a
-/// SOCKS5 proxy.
+/// Outbound UDP leg: a plain socket (connected to a fixed peer, or
+/// unconnected for per-packet addressing), or one relayed through a SOCKS5
+/// proxy.
 pub enum UdpOutbound {
-    Direct(UdpSocket),
+    Direct {
+        socket: UdpSocket,
+        /// The peer the socket is connected to, if any. A connected socket
+        /// gets kernel-side source filtering but must use `send`, not
+        /// `send_to` (the latter fails with EISCONN on connected sockets).
+        connected_to: Option<SocketAddr>,
+    },
     Proxied(Socks5UdpAssociate),
 }
 
 impl UdpOutbound {
     pub fn local_addr(&self) -> Result<SocketAddr> {
         match self {
-            Self::Direct(socket) => Ok(socket.local_addr()?),
+            Self::Direct { socket, .. } => Ok(socket.local_addr()?),
             Self::Proxied(associate) => associate.local_addr(),
         }
     }
 
-    /// Send `payload` to `target`. The direct leg requires an already
-    /// resolved target (its socket is connected to it).
+    /// Send `payload` to `target`. A connected direct leg ignores `target`
+    /// (the kernel enforces the connected peer); an unconnected direct leg
+    /// requires an already resolved address.
     pub async fn send_to(&self, payload: &[u8], target: &UdpTarget) -> Result<usize> {
         match self {
-            Self::Direct(socket) => match target {
-                UdpTarget::Ip(_) => Ok(socket.send(payload).await?),
-                UdpTarget::Domain(host, port) => Err(AnyTlsError::Protocol(format!(
+            Self::Direct {
+                socket,
+                connected_to,
+            } => match (connected_to, target) {
+                (Some(_), _) => Ok(socket.send(payload).await?),
+                (None, UdpTarget::Ip(addr)) => Ok(socket.send_to(payload, *addr).await?),
+                (None, UdpTarget::Domain(host, port)) => Err(AnyTlsError::Protocol(format!(
                     "direct UDP outbound requires a resolved target, got domain {host}:{port}"
                 ))),
             },
@@ -383,7 +395,7 @@ impl UdpOutbound {
 
     pub async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         match self {
-            Self::Direct(socket) => Ok(socket.recv_from(buf).await?),
+            Self::Direct { socket, .. } => Ok(socket.recv_from(buf).await?),
             Self::Proxied(associate) => associate.recv_from(buf).await,
         }
     }
@@ -418,7 +430,7 @@ fn encode_socks_addr(host: &str, port: u16) -> Result<Vec<u8>> {
 }
 
 /// Encode a resolved socket address as a SOCKS5 address (for UDP headers).
-fn encode_sockaddr_into(buf: &mut Vec<u8>, addr: SocketAddr) {
+pub(crate) fn encode_sockaddr_into(buf: &mut Vec<u8>, addr: SocketAddr) {
     match addr.ip() {
         IpAddr::V4(ip) => {
             buf.push(ATYP_IPV4);
