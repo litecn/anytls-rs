@@ -4,6 +4,7 @@ use crate::padding::PaddingFactory;
 use crate::util::{AnyTlsError, Result};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Size of the password digest sent during authentication.
@@ -33,8 +34,8 @@ pub async fn authenticate_client<R: AsyncReadExt + Unpin>(
     let mut password_hash = [0u8; 32];
     reader.read_exact(&mut password_hash).await?;
 
-    // Verify password
-    if password_hash != *expected_password_hash {
+    // Verify password (constant-time to avoid timing side channels)
+    if password_hash.ct_eq(expected_password_hash).unwrap_u8() != 1 {
         return Err(AnyTlsError::AuthenticationFailed);
     }
 

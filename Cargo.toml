@@ -37,8 +37,8 @@ rcgen = "0.14"  # Certificate generation
 rustls-pemfile = "2"
 rustls-native-certs = "0.8"  # System root store for --forward https verification
 
-# 序列化
-serde = { version = "1", features = ["derive"] }
+# 常数时间比较（密码哈希）
+subtle = "2"
 
 # 网络协议
 bytes = "1.10.1"

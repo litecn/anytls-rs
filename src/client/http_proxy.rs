@@ -79,6 +79,13 @@ pub(crate) async fn handle_http_proxy_connection(
 
     if request.is_connect {
         send_connect_success(&mut client_conn).await?;
+        // Bytes the client pipelined right after the CONNECT header belong
+        // to the tunnel payload and must be forwarded, not dropped.
+        if !request.body.is_empty() {
+            session
+                .write_data_frame(proxy_stream.id(), Bytes::from(request.body.clone()))
+                .await?;
+        }
     } else {
         let request_bytes = build_forward_request(&request)?;
         session
@@ -243,11 +250,9 @@ fn determine_target(
 
     let mut host_header: Option<String> = None;
     for header in headers {
-        if let Some(rest) = header.strip_prefix("Host:") {
-            host_header = Some(rest.trim().to_string());
-            break;
-        } else if let Some(rest) = header.strip_prefix("host:") {
-            host_header = Some(rest.trim().to_string());
+        // HTTP field names are case-insensitive (RFC 9110 §5).
+        if header.len() >= 5 && header[..5].eq_ignore_ascii_case("host:") {
+            host_header = Some(header[5..].trim().to_string());
             break;
         }
     }

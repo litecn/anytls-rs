@@ -217,23 +217,19 @@ async fn stream_to_udp(
 
         // Read one UDP packet (Length + Data format)
         let payload = match read_udp_packet(&mut reader_guard).await {
-            Ok(data) => data,
+            Ok(Some(data)) => data,
+            Ok(None) => {
+                tracing::debug!("[UDP Client] Stream closed (EOF), stopping Stream → UDP");
+                break;
+            }
             Err(e) => {
-                if e.to_string().contains("UnexpectedEof") || e.to_string().contains("EOF") {
-                    tracing::debug!("[UDP Client] Stream closed (EOF), stopping Stream → UDP");
-                    break;
-                }
                 tracing::error!("[UDP Client] Failed to read UDP packet from stream: {}", e);
                 return Err(e);
             }
         };
 
         drop(reader_guard);
-
-        if payload.is_empty() {
-            tracing::debug!("[UDP Client] Empty packet, stream might be closed");
-            break;
-        }
+        // A zero-length payload is a valid empty datagram and is forwarded.
 
         tracing::trace!("[UDP Client] Stream → UDP: {} bytes", payload.len());
 
@@ -264,30 +260,31 @@ async fn stream_to_udp(
 /// Read one UDP packet from stream
 ///
 /// Format: | Length (2 bytes BE) | Payload |
-async fn read_udp_packet(reader: &mut crate::session::StreamReader) -> Result<Vec<u8>> {
+///
+/// Returns `Ok(Some(payload))` for a packet (possibly zero-length),
+/// `Ok(None)` on clean stream EOF.
+async fn read_udp_packet(reader: &mut crate::session::StreamReader) -> Result<Option<Vec<u8>>> {
     // Read 2-byte length (Big-Endian)
     let mut len_buf = [0u8; 2];
-    reader
-        .read_exact(&mut len_buf)
-        .await
-        .map_err(AnyTlsError::Io)?;
+    match reader.read_exact(&mut len_buf).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(AnyTlsError::Io(e)),
+    }
 
     // u16 can never exceed MAX_UDP_PACKET_SIZE (65535), so no size check
     // is needed here.
     let len = u16::from_be_bytes(len_buf) as usize;
 
-    if len == 0 {
-        return Ok(Vec::new());
+    // Read the actual payload (a zero-length read succeeds immediately)
+    let mut data = vec![0u8; len];
+    match reader.read_exact(&mut data).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(AnyTlsError::Io(e)),
     }
 
-    // Read the actual payload
-    let mut data = vec![0u8; len];
-    reader
-        .read_exact(&mut data)
-        .await
-        .map_err(AnyTlsError::Io)?;
-
-    Ok(data)
+    Ok(Some(data))
 }
 
 /// Encode UDP packet (simple format)

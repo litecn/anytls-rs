@@ -77,7 +77,7 @@ impl StreamHandler for TcpProxyHandler {
 
             tracing::info!(
                 "[Proxy] Destination: {}:{}",
-                destination.addr,
+                sanitize_addr(&destination.addr),
                 destination.port
             );
 
@@ -118,6 +118,17 @@ impl StreamHandler for TcpProxyHandler {
         })
     }
 }
+/// Escape control characters in a client-supplied address before it is
+/// embedded in log lines (prevents log injection via crafted domains).
+fn sanitize_addr(addr: &str) -> String {
+    if addr.bytes().all(|b| !b.is_ascii_control() && b != b' ') {
+        return addr.to_string();
+    }
+    addr.chars()
+        .map(|c| if c.is_control() || c == ' ' { '.' } else { c })
+        .collect()
+}
+
 /// SOCKS5 address (similar to Go's M.Socksaddr)
 #[derive(Debug, Clone)]
 struct SocksAddr {
@@ -278,7 +289,7 @@ async fn proxy_tcp_connection_with_synack_internal(
         destination.port
     );
 
-    let target_display = format!("{}:{}", destination.addr, destination.port);
+    let target_display = format!("{}:{}", sanitize_addr(&destination.addr), destination.port);
     // When an upstream SOCKS5 proxy is configured, hand the (possibly domain)
     // target to the proxy unresolved; otherwise resolve locally and connect
     // directly.
@@ -328,9 +339,12 @@ async fn proxy_tcp_connection_with_synack_internal(
             // Send SYNACK with error if protocol version >= 2
             // Note: All streams should receive SYNACK in protocol v2+, including stream_id=1
             if peer_version >= 2 {
-                let error_msg = format!("Failed to connect to {}: {}", target_display, e);
-                let synack_frame =
-                    Frame::with_data(Command::SynAck, stream_id, Bytes::from(error_msg));
+                // Generic detail to the client; specifics stay in the log.
+                let synack_frame = Frame::with_data(
+                    Command::SynAck,
+                    stream_id,
+                    Bytes::from_static(b"open failed: connection failed"),
+                );
                 if let Err(send_err) = session.write_control_frame(synack_frame).await {
                     tracing::error!("[Proxy] Failed to send SYNACK with error: {}", send_err);
                 }
@@ -341,21 +355,27 @@ async fn proxy_tcp_connection_with_synack_internal(
             )));
         }
         Err(_) => {
-            let error_msg = format!(
-                "Connection timeout ({}s) to {}",
+            tracing::error!(
+                "[Proxy] Connection timeout ({}s) to {}",
                 connect_timeout.as_secs(),
                 target_display
             );
-            tracing::error!("[Proxy] {}", error_msg);
             // Send SYNACK with timeout error
             if peer_version >= 2 {
-                let synack_frame =
-                    Frame::with_data(Command::SynAck, stream_id, Bytes::from(error_msg.clone()));
+                let synack_frame = Frame::with_data(
+                    Command::SynAck,
+                    stream_id,
+                    Bytes::from_static(b"open failed: connection timeout"),
+                );
                 if let Err(send_err) = session.write_control_frame(synack_frame).await {
                     tracing::error!("[Proxy] Failed to send SYNACK with error: {}", send_err);
                 }
             }
-            return Err(AnyTlsError::Protocol(error_msg));
+            return Err(AnyTlsError::Protocol(format!(
+                "Connection timeout ({}s) to {}",
+                connect_timeout.as_secs(),
+                target_display
+            )));
         }
     };
 

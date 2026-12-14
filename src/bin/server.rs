@@ -83,7 +83,7 @@ async fn main() -> Result<()> {
                 let value = args
                     .next()
                     .context("Expected value after --min-idle-session")?;
-                min_idle_session = Some(parse_usize(&value, "--min-idle-session")?);
+                min_idle_session = Some(parse_positive_usize(&value, "--min-idle-session")?);
             }
             "-L" | "--log-level" => {
                 log_level = args
@@ -148,7 +148,7 @@ async fn main() -> Result<()> {
                 println!();
                 println!("Options:");
                 println!("  -l, --listen ADDRESS      Listen address (default: 0.0.0.0:8443)");
-                println!("  -p, --password PASSWORD    Server password (required)");
+                println!("  -p, --password PASSWORD    Server password (or ANYTLS_PASSWORD env)");
                 println!("      --cert FILE            Path to PEM encoded TLS certificate");
                 println!("      --key  FILE            Path to PEM encoded TLS private key");
                 println!("      --padding-scheme FILE  Path to padding scheme file");
@@ -220,7 +220,11 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let password = password.context("Password is required (use -p or --password)")?;
+    // CLI flag wins; otherwise fall back to the environment so systemd
+    // units / containers can avoid putting the secret on the command line.
+    let password = password
+        .or_else(|| std::env::var("ANYTLS_PASSWORD").ok().filter(|p| !p.is_empty()))
+        .context("Password is required (use -p, --password, or ANYTLS_PASSWORD)")?;
 
     // Load padding scheme if provided
     let padding = if let Some(file_path) = padding_scheme_file {
@@ -387,8 +391,9 @@ async fn main() -> Result<()> {
 
             info!("[Server] SIGHUP handler ready (send SIGHUP to reload certificates)");
 
-            loop {
-                sighup.recv().await;
+            // recv() returns None if the signal registration fails; exit the
+            // task instead of spinning forever.
+            while sighup.recv().await.is_some() {
                 info!("[Server] SIGHUP received, reloading certificates...");
 
                 match reloader.reload() {
@@ -436,6 +441,14 @@ fn parse_usize(value: &str, flag: &str) -> Result<usize> {
     value
         .parse::<usize>()
         .map_err(|e| anyhow::anyhow!("{} expects a non-negative integer: {}", flag, e))
+}
+
+fn parse_positive_usize(value: &str, flag: &str) -> Result<usize> {
+    let parsed = parse_usize(value, flag)?;
+    if parsed == 0 {
+        anyhow::bail!("{} expects a value greater than 0", flag);
+    }
+    Ok(parsed)
 }
 
 fn parse_dns_entries(value: &str) -> Vec<String> {

@@ -73,7 +73,7 @@ async fn main() -> Result<()> {
                 let value = args
                     .next()
                     .context("Expected value after --min-idle-session")?;
-                min_idle_sessions = Some(parse_usize(&value, "--min-idle-session")?);
+                min_idle_sessions = Some(parse_positive_usize(&value, "--min-idle-session")?);
             }
             "-L" | "--log-level" => {
                 log_level = args
@@ -183,6 +183,16 @@ async fn main() -> Result<()> {
     if let Some(count) = min_idle_sessions {
         pool_config.min_idle_sessions = count;
     }
+    // The session heartbeat runs at check_interval and expires sessions at
+    // idle_timeout; a timeout not larger than the check interval makes the
+    // heartbeat fire too late (or never) to keep sessions alive.
+    if pool_config.idle_timeout <= pool_config.check_interval {
+        anyhow::bail!(
+            "--idle-session-timeout ({}s) must be greater than --idle-session-check-interval ({}s)",
+            pool_config.idle_timeout.as_secs(),
+            pool_config.check_interval.as_secs()
+        );
+    }
 
     info!("{APP_NAME} v{VERSION}");
     info!("TLS SNI host: {}", effective_sni);
@@ -274,6 +284,14 @@ fn parse_usize(value: &str, flag: &str) -> Result<usize> {
     value
         .parse::<usize>()
         .map_err(|e| anyhow::anyhow!("{} expects a non-negative integer: {}", flag, e))
+}
+
+fn parse_positive_usize(value: &str, flag: &str) -> Result<usize> {
+    let parsed = parse_usize(value, flag)?;
+    if parsed == 0 {
+        anyhow::bail!("{} expects a value greater than 0", flag);
+    }
+    Ok(parsed)
 }
 
 fn derive_sni_from_server_addr(addr: &str) -> String {

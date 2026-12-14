@@ -11,6 +11,7 @@ use crate::util::{
 };
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -210,7 +211,13 @@ impl Server {
                             )
                             .await
                             {
-                                tracing::error!("[Server] Connection error: {}", e);
+                                // Failed authentication is expected noise
+                                // (scanners, decoy hits): log it quietly.
+                                if matches!(e, AnyTlsError::AuthenticationFailed) {
+                                    tracing::debug!("[Server] {}", e);
+                                } else {
+                                    tracing::error!("[Server] Connection error: {}", e);
+                                }
                             }
                         }
                         .instrument(span),
@@ -299,9 +306,9 @@ async fn handle_connection(
     }
 
     // Authenticate client decision (the auth prefix was already read by the
-    // timed entry phase above).
-    let authenticated =
-        prefix_len == PASSWORD_DIGEST_SIZE + 2 && prefix[..PASSWORD_DIGEST_SIZE] == password_hash;
+    // timed entry phase above). Constant-time compare of the password digest.
+    let authenticated = prefix_len == PASSWORD_DIGEST_SIZE + 2
+        && bool::from(prefix[..PASSWORD_DIGEST_SIZE].ct_eq(&password_hash));
     if !authenticated {
         if let Some(target) = forward_target.as_ref() {
             tracing::debug!(

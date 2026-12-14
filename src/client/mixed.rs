@@ -18,6 +18,8 @@ use tokio::net::{TcpListener, TcpStream};
 const DETECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Short pause used while an HTTP method prefix is still incomplete.
 const DETECT_RETRY_DELAY: Duration = Duration::from_millis(2);
+/// Upper bound for the detection retry backoff.
+const MAX_DETECT_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 /// The proxy protocol detected on a mixed listener connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -116,6 +118,8 @@ async fn handle_mixed_connection(mut stream: TcpStream, client: Arc<Client>) -> 
 /// match any supported protocol.
 async fn detect_listener_protocol(stream: &TcpStream) -> std::io::Result<Option<ListenerProtocol>> {
     let mut peek_buf = [0u8; 16];
+    let mut last_size = 0usize;
+    let mut delay = DETECT_RETRY_DELAY;
     loop {
         let size = stream.peek(&mut peek_buf).await?;
         if size == 0 {
@@ -127,7 +131,16 @@ async fn detect_listener_protocol(stream: &TcpStream) -> std::io::Result<Option<
             0x04 => return Ok(Some(ListenerProtocol::Socks4)),
             _ if is_http_request(bytes) => return Ok(Some(ListenerProtocol::Http)),
             _ if could_be_http_request_prefix(bytes) => {
-                tokio::time::sleep(DETECT_RETRY_DELAY).await;
+                // Exponential backoff while the peeked prefix stops growing:
+                // a stalled client would otherwise spin at a fixed 2ms rate
+                // until the outer detection timeout.
+                if size == last_size {
+                    delay = (delay * 2).min(MAX_DETECT_RETRY_DELAY);
+                } else {
+                    delay = DETECT_RETRY_DELAY;
+                }
+                last_size = size;
+                tokio::time::sleep(delay).await;
             }
             _ => return Ok(None),
         }
