@@ -81,9 +81,15 @@ impl StreamHandler for TcpProxyHandler {
                 destination.port
             );
 
-            // Check if this is a UDP over TCP request
-            if destination.addr.contains("udp-over-tcp.arpa") {
+            // Check if this is a UDP over TCP request.
+            // Exact match on the magic address (same as sing-box): a suffix or
+            // substring match would let unrelated domains such as
+            // "evil.udp-over-tcp.arpa" reach the UDP handler.
+            if destination.addr == crate::client::udp_client::UDP_OVER_TCP_MAGIC_ADDR {
                 tracing::debug!("[Proxy] Detected UDP over TCP request");
+                // The SYNACK must be sent *before* reading the inner request:
+                // the inner request is stream data, and v2 clients do not
+                // send data until they have been acked.
                 if peer_version >= 2 {
                     tracing::debug!(
                         "[Proxy] Sending SYNACK for UDP stream {} (connection established)",
@@ -142,7 +148,7 @@ async fn read_socks_addr(stream: Arc<Stream>) -> Result<SocksAddr> {
     {
         let mut reader = reader_mutex.lock().await;
         reader
-            .read(&mut atyp_buf)
+            .read_exact(&mut atyp_buf)
             .await
             .map_err(|e| AnyTlsError::Protocol(format!("Failed to read address type: {}", e)))?;
     }

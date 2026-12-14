@@ -1841,7 +1841,7 @@ mod tests {
         let (stream, synack_rx) = client_session.open_stream().await.unwrap();
         let id = stream.id();
         // Consume the server-side stream created by the SYN.
-        let _ = synack_rx;
+        let _synack_rx = synack_rx;
 
         // Write data, then half-close.
         stream.send_data(Bytes::from("last words")).await.unwrap();

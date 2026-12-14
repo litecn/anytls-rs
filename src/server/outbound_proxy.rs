@@ -10,6 +10,7 @@
 
 use crate::util::{AnyTlsError, Result, split_host_port_strict};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
@@ -204,8 +205,25 @@ impl OutboundProxy {
 
     /// Create a UDP association through the proxy (RFC 1928 UDP ASSOCIATE).
     pub async fn udp_associate(&self) -> Result<Socks5UdpAssociate> {
-        let mut stream = TcpStream::connect((self.host.as_str(), self.port)).await?;
-        self.handshake(&mut stream).await?;
+        // Bound the whole setup (TCP connect + handshake + ASSOCIATE reply)
+        // so an unreachable proxy cannot stall the UDP relay task forever.
+        const UDP_ASSOCIATE_TIMEOUT: Duration = Duration::from_secs(15);
+        let mut stream = tokio::time::timeout(
+            UDP_ASSOCIATE_TIMEOUT,
+            async {
+                let mut stream = TcpStream::connect((self.host.as_str(), self.port)).await?;
+                self.handshake(&mut stream).await?;
+                std::result::Result::<_, AnyTlsError>::Ok(stream)
+            },
+        )
+        .await
+        .map_err(|_| {
+            AnyTlsError::Protocol(format!(
+                "outbound proxy {host}:{port} UDP ASSOCIATE timed out after {UDP_ASSOCIATE_TIMEOUT:?}",
+                host = self.host,
+                port = self.port
+            ))
+        })??;
 
         // Request a relay bound to 0.0.0.0:0; the proxy replies with its
         // relay endpoint, which is where datagrams must be sent.
@@ -241,7 +259,14 @@ impl OutboundProxy {
         }
         let relay = read_socks_addr(&mut stream).await?;
 
-        let socket = UdpSocket::bind("0.0.0.0:0").await?;
+        // Bind in the relay's address family, then connect: connected UDP
+        // sockets filter stray sources and work correctly with IPv6 relays.
+        let bind_addr: SocketAddr = if relay.is_ipv4() {
+            "0.0.0.0:0".parse().expect("valid literal")
+        } else {
+            "[::]:0".parse().expect("valid literal")
+        };
+        let socket = UdpSocket::bind(bind_addr).await?;
         socket.connect(relay).await?;
         // Keep the controlling TCP connection open for the lifetime of the
         // association: dropping it would tear down the relay on many proxies.
@@ -262,6 +287,23 @@ pub struct Socks5UdpAssociate {
     _control: TcpStream,
 }
 
+/// Destination for an outbound UDP datagram: either a resolved address or a
+/// domain to be resolved by the upstream proxy (socks5h semantics for UDP).
+#[derive(Debug, Clone)]
+pub enum UdpTarget {
+    Ip(SocketAddr),
+    Domain(String, u16),
+}
+
+impl std::fmt::Display for UdpTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ip(addr) => write!(f, "{addr}"),
+            Self::Domain(host, port) => write!(f, "{host}:{port}"),
+        }
+    }
+}
+
 impl Socks5UdpAssociate {
     pub fn relay_addr(&self) -> SocketAddr {
         self.relay
@@ -272,27 +314,46 @@ impl Socks5UdpAssociate {
     }
 
     /// Send a payload to `target` through the relay (adds SOCKS5 UDP header).
-    pub async fn send_to(&self, payload: &[u8], target: SocketAddr) -> Result<usize> {
+    /// Domains are encoded as-is: the proxy performs the DNS lookup.
+    pub async fn send_to(&self, payload: &[u8], target: &UdpTarget) -> Result<usize> {
         let mut packet = Vec::with_capacity(5 + 18 + payload.len());
         packet.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV (2 bytes) + FRAG
-        encode_sockaddr_into(&mut packet, target);
+        match target {
+            UdpTarget::Ip(addr) => encode_sockaddr_into(&mut packet, *addr),
+            UdpTarget::Domain(host, port) => {
+                packet.extend_from_slice(&encode_socks_addr(host, *port)?);
+            }
+        }
         packet.extend_from_slice(payload);
         let sent = self.socket.send(&packet).await?;
         Ok(sent.saturating_sub(packet.len() - payload.len()))
     }
 
     /// Receive one relayed datagram, stripping the SOCKS5 UDP header.
+    /// Fragmented datagrams (FRAG != 0) are unsupported; they are logged and
+    /// skipped rather than tearing down the whole association.
     pub async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         let mut raw = vec![0u8; buf.len().max(512)];
-        let (n, _from) = self.socket.recv_from(&mut raw).await?;
-        let (source, payload) = decode_udp_header(&raw[..n])?;
-        let copy_len = payload.len().min(buf.len());
-        buf[..copy_len].copy_from_slice(&payload[..copy_len]);
-        Ok((copy_len, source))
+        loop {
+            let (n, _from) = self.socket.recv_from(&mut raw).await?;
+            if n >= 3 && raw[2] != 0 {
+                tracing::warn!(
+                    "skipping fragmented SOCKS5 UDP datagram (FRAG={:#04x}, {} bytes)",
+                    raw[2],
+                    n
+                );
+                continue;
+            }
+            let (source, payload) = decode_udp_header(&raw[..n])?;
+            let copy_len = payload.len().min(buf.len());
+            buf[..copy_len].copy_from_slice(&payload[..copy_len]);
+            return Ok((copy_len, source));
+        }
     }
 }
 
-/// Outbound UDP leg: a plain socket, or one relayed through a SOCKS5 proxy.
+/// Outbound UDP leg: a plain (connected) socket, or one relayed through a
+/// SOCKS5 proxy.
 pub enum UdpOutbound {
     Direct(UdpSocket),
     Proxied(Socks5UdpAssociate),
@@ -306,9 +367,16 @@ impl UdpOutbound {
         }
     }
 
-    pub async fn send_to(&self, payload: &[u8], target: SocketAddr) -> Result<usize> {
+    /// Send `payload` to `target`. The direct leg requires an already
+    /// resolved target (its socket is connected to it).
+    pub async fn send_to(&self, payload: &[u8], target: &UdpTarget) -> Result<usize> {
         match self {
-            Self::Direct(socket) => Ok(socket.send_to(payload, target).await?),
+            Self::Direct(socket) => match target {
+                UdpTarget::Ip(_) => Ok(socket.send(payload).await?),
+                UdpTarget::Domain(host, port) => Err(AnyTlsError::Protocol(format!(
+                    "direct UDP outbound requires a resolved target, got domain {host}:{port}"
+                ))),
+            },
             Self::Proxied(associate) => associate.send_to(payload, target).await,
         }
     }
@@ -714,7 +782,10 @@ mod tests {
 
         let proxy = OutboundProxy::parse(&format!("socks5://{proxy_addr}")).unwrap();
         let associate = proxy.udp_associate().await.unwrap();
-        associate.send_to(b"hello-udp", target_addr).await.unwrap();
+        associate
+            .send_to(b"hello-udp", &UdpTarget::Ip(target_addr))
+            .await
+            .unwrap();
         let mut buf = [0u8; 64];
         let (n, src) = associate.recv_from(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"hello-udp");
