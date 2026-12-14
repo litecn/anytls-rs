@@ -36,6 +36,9 @@ async fn main() -> Result<()> {
     let mut dns_servers: Vec<String> = Vec::new();
     let mut forward_target: Option<String> = None;
     let mut outbound_proxy: Option<String> = None;
+    let mut handshake_timeout: Option<u64> = None;
+    let mut max_connections: Option<usize> = None;
+    let mut max_streams_per_session: Option<usize> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -115,6 +118,27 @@ async fn main() -> Result<()> {
                         .context("Expected proxy URL after --outbound-proxy")?,
                 );
             }
+            "--handshake-timeout" => {
+                let value = args
+                    .next()
+                    .context("Expected seconds after --handshake-timeout")?;
+                // 0 disables the timeout entirely.
+                handshake_timeout = Some(parse_usize(&value, "--handshake-timeout")? as u64);
+            }
+            "--max-connections" => {
+                let value = args
+                    .next()
+                    .context("Expected count after --max-connections")?;
+                // 0 means unlimited (same as the default).
+                max_connections = Some(parse_usize(&value, "--max-connections")?);
+            }
+            "--max-streams-per-session" => {
+                let value = args
+                    .next()
+                    .context("Expected count after --max-streams-per-session")?;
+                // 0 disables the limit.
+                max_streams_per_session = Some(parse_usize(&value, "--max-streams-per-session")?);
+            }
             "-V" | "--version" => {
                 println!("{APP_NAME} {VERSION}");
                 return Ok(());
@@ -157,6 +181,17 @@ async fn main() -> Result<()> {
                 );
                 println!(
                     "      --outbound-proxy URL   Route outbound traffic through this socks5://[user:pass@]host:port proxy"
+                );
+                println!();
+                println!("Hardening Options (lenient defaults):");
+                println!(
+                    "      --handshake-timeout SECS      Timeout for TLS handshake + auth (default: 30, 0 = disabled)"
+                );
+                println!(
+                    "      --max-connections COUNT       Max concurrent connections (default: unlimited)"
+                );
+                println!(
+                    "      --max-streams-per-session N   Max concurrent streams per session (default: 1024, 0 = unlimited)"
                 );
                 #[cfg(unix)]
                 {
@@ -293,6 +328,32 @@ async fn main() -> Result<()> {
             .map_err(|e| anyhow::anyhow!("Invalid --outbound-proxy URL: {e}"))?;
         info!("[Server] Outbound traffic will be routed via SOCKS5 proxy {proxy}");
         server = server.with_outbound_proxy(proxy);
+    }
+
+    // Entry-phase hardening (all lenient by default; see help text)
+    if let Some(secs) = handshake_timeout {
+        server = server.with_handshake_timeout((secs > 0).then(|| Duration::from_secs(secs)));
+        if secs == 0 {
+            info!("[Server] Handshake timeout disabled");
+        } else {
+            info!("[Server] Handshake/auth timeout: {secs}s");
+        }
+    }
+    if let Some(max) = max_connections {
+        server = server.with_max_connections((max > 0).then_some(max));
+        if max == 0 {
+            info!("[Server] Connection limit disabled");
+        } else {
+            info!("[Server] Max concurrent connections: {max}");
+        }
+    }
+    if let Some(max) = max_streams_per_session {
+        server = server.with_max_streams_per_session(max);
+        if max == 0 {
+            info!("[Server] Per-session stream limit disabled");
+        } else {
+            info!("[Server] Max concurrent streams per session: {max}");
+        }
     }
 
     // Start certificate file watching if enabled

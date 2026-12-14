@@ -164,6 +164,11 @@ impl SessionPool {
             removed = field::Empty,
             remaining = field::Empty
         );
+        // Enter is safe here: the guard is dropped before any await below
+        // (records happen synchronously at the end while the write guard is
+        // still held, and the function's remaining awaits all precede the
+        // span creation). To keep that invariant explicit, do the work in a
+        // synchronous inner scope.
         let _cleanup_guard = cleanup_span.enter();
         let mut to_remove = Vec::new();
         let mut active_count = 0;
@@ -210,27 +215,37 @@ impl SessionPool {
             to_remove.push(*seq);
         }
 
-        // Remove expired sessions
+        // Remove expired sessions. Close them *outside* the entered span:
+        // close() awaits, and a span guard entered via enter() must never be
+        // held across an await point.
+        let mut closing = Vec::with_capacity(to_remove.len());
         for seq in &to_remove {
             if let Some(pooled) = sessions.remove(seq) {
-                // Close the session
-                if let Err(e) = pooled.session.close().await {
-                    tracing::warn!("[SessionPool] Failed to close session {}: {}", seq, e);
-                }
+                closing.push((seq, pooled.session));
             }
         }
 
         let removed = to_remove.len();
+        cleanup_span.record("removed", removed as u64);
+        cleanup_span.record("remaining", sessions.len() as u64);
+        drop(_cleanup_guard);
+        drop(sessions);
+
+        for (seq, session) in closing {
+            // Close the session
+            if let Err(e) = session.close().await {
+                tracing::warn!("[SessionPool] Failed to close session {}: {}", seq, e);
+            }
+        }
+
         if removed > 0 {
             tracing::debug!(
                 "[SessionPool] Cleaned up {} expired sessions ({} -> {} idle)",
                 removed,
                 initial_count,
-                sessions.len()
+                self.idle_count().await
             );
         }
-        cleanup_span.record("removed", removed as u64);
-        cleanup_span.record("remaining", sessions.len() as u64);
     }
 
     /// Start automatic cleanup task

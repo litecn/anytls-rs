@@ -5,13 +5,42 @@ use crate::server::forward::{ForwardTarget, read_auth_prefix, relay_forward_stre
 use crate::server::handler::{StreamHandler, TcpProxyHandler};
 use crate::server::outbound_proxy::OutboundProxy;
 use crate::session::Session;
+use crate::session::session::DEFAULT_MAX_STREAMS_PER_SESSION;
 use crate::util::{
     AnyTlsError, PASSWORD_DIGEST_SIZE, Result, StringMap, configure_tcp_stream, hash_password,
 };
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tracing::{Instrument, Span, field, info_span};
+
+/// Default timeout for the connection entry phase (TLS handshake + auth
+/// header). Deliberately generous: weak links (e.g. congested international
+/// uplinks) can take tens of seconds for an RSA handshake. 0 disables it.
+pub const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 30;
+
+/// Default bound on the per-connection new-stream callback queue.
+const STREAM_CALLBACK_QUEUE_CAPACITY: usize = 256;
+
+/// Per-connection admission limits, shared by the accept loop and handlers.
+#[derive(Clone, Copy)]
+struct Limits {
+    handshake_timeout: Option<Duration>,
+    max_streams_per_session: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: (DEFAULT_HANDSHAKE_TIMEOUT_SECS > 0)
+                .then(|| Duration::from_secs(DEFAULT_HANDSHAKE_TIMEOUT_SECS)),
+            max_streams_per_session: DEFAULT_MAX_STREAMS_PER_SESSION,
+        }
+    }
+}
 
 /// Server manages AnyTLS server connections
 pub struct Server {
@@ -22,6 +51,9 @@ pub struct Server {
     server_settings: Option<StringMap>,
     forward_target: Option<ForwardTarget>,
     outbound_proxy: Option<Arc<OutboundProxy>>,
+    limits: Limits,
+    /// Global connection admission gate. `None` means unlimited.
+    connection_slots: Option<Arc<Semaphore>>,
 }
 
 impl Server {
@@ -42,6 +74,8 @@ impl Server {
             server_settings,
             forward_target: None,
             outbound_proxy: None,
+            limits: Limits::default(),
+            connection_slots: None,
         }
     }
 
@@ -62,6 +96,8 @@ impl Server {
             server_settings,
             forward_target: None,
             outbound_proxy: None,
+            limits: Limits::default(),
+            connection_slots: None,
         }
     }
 
@@ -87,6 +123,27 @@ impl Server {
         self
     }
 
+    /// Timeout for the connection entry phase (TLS handshake + auth header).
+    /// `None` disables it. Defaults to [`DEFAULT_HANDSHAKE_TIMEOUT_SECS`].
+    pub fn with_handshake_timeout(mut self, dur: Option<Duration>) -> Self {
+        self.limits.handshake_timeout = dur;
+        self
+    }
+
+    /// Maximum number of concurrently accepted connections. `None` (the
+    /// default) means unlimited.
+    pub fn with_max_connections(mut self, max: Option<usize>) -> Self {
+        self.connection_slots = max.map(|m| Arc::new(Semaphore::new(m)));
+        self
+    }
+
+    /// Maximum number of concurrently open streams per session. 0 disables
+    /// the limit. Defaults to [`DEFAULT_MAX_STREAMS_PER_SESSION`].
+    pub fn with_max_streams_per_session(mut self, max: usize) -> Self {
+        self.limits.max_streams_per_session = max;
+        self
+    }
+
     /// Start the server and listen for connections
     pub async fn listen(&self, addr: &str) -> Result<()> {
         let listener = TcpListener::bind(addr).await?;
@@ -98,13 +155,38 @@ impl Server {
             match listener.accept().await {
                 Ok((stream, addr)) => {
                     accept_backoff_us = 0;
-                    let tls_config = self.tls_config.read().unwrap().clone();
+                    // Admission control: when the connection budget is full,
+                    // drop the connection immediately instead of queueing it.
+                    let permit = match self.connection_slots.as_ref() {
+                        None => None,
+                        Some(slots) => match slots.clone().try_acquire_owned() {
+                            Ok(permit) => Some(permit),
+                            Err(_) => {
+                                tracing::debug!(
+                                    "[Server] Rejecting connection from {}: connection limit reached",
+                                    addr
+                                );
+                                continue;
+                            }
+                        },
+                    };
+                    // Recover from a poisoned lock rather than crashing the
+                    // accept loop: the data is an Arc<TlsAcceptor> that a
+                    // panicking writer could not have left inconsistent.
+                    let tls_config = {
+                        let guard = self
+                            .tls_config
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.clone()
+                    };
                     let password_hash = self.password_hash;
                     let padding = Arc::clone(&self.padding);
                     let on_new_stream = self.on_new_stream.clone();
                     let server_settings = self.server_settings.clone();
                     let forward_target = self.forward_target.clone();
                     let outbound_proxy = self.outbound_proxy.clone();
+                    let limits = self.limits;
                     let span = info_span!(
                         "anytls.connection",
                         peer_addr = %addr,
@@ -113,6 +195,8 @@ impl Server {
 
                     tokio::spawn(
                         async move {
+                            // The permit lives as long as the connection.
+                            let _permit = permit;
                             if let Err(e) = handle_connection(
                                 stream,
                                 tls_config,
@@ -122,6 +206,7 @@ impl Server {
                                 server_settings,
                                 forward_target,
                                 outbound_proxy,
+                                limits,
                             )
                             .await
                             {
@@ -140,6 +225,7 @@ impl Server {
 }
 
 /// Handle a single TCP connection
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     tcp_stream: tokio::net::TcpStream,
     tls_config: Arc<TlsAcceptor>,
@@ -149,6 +235,7 @@ async fn handle_connection(
     server_settings: Option<StringMap>,
     forward_target: Option<ForwardTarget>,
     outbound_proxy: Option<Arc<OutboundProxy>>,
+    limits: Limits,
 ) -> Result<()> {
     let peer_addr = tcp_stream
         .peer_addr()
@@ -162,15 +249,44 @@ async fn handle_connection(
         tls_version = field::Empty,
         cipher_suite = field::Empty
     );
-    let _handshake_guard = handshake_span.enter();
+    // The handshake span is attached to the entry future via instrument
+    // (never enter: the entry phase awaits, and an entered guard must not be
+    // held across an await point).
     tracing::info!("[Server] New connection from {}", peer_addr);
     // Perform TLS handshake
     tracing::debug!("[Server] Starting TLS handshake");
-    let mut tls_stream = tls_config.accept(tcp_stream).await.map_err(|e| {
-        tracing::error!("[Server] TLS handshake failed: {}", e);
-        AnyTlsError::Tls(format!("TLS handshake failed: {}", e))
-    })?;
-    tracing::debug!("[Server] TLS handshake successful");
+    // Entry-phase timeout: a client that starts a TCP connection but stalls
+    // (half-open, half-MITM, or hostile) must not pin a task forever. The
+    // default is generous enough for weak links doing full RSA handshakes.
+    let entry = async {
+        let mut tls_stream = tls_config.accept(tcp_stream).await.map_err(|e| {
+            tracing::error!("[Server] TLS handshake failed: {}", e);
+            AnyTlsError::Tls(format!("TLS handshake failed: {}", e))
+        })?;
+        tracing::debug!("[Server] TLS handshake successful");
+        // Authenticate client: read the fixed auth header manually so that an
+        // unauthenticated connection can be forwarded verbatim (bytes already
+        // read are replayed to the forward target).
+        tracing::debug!("[Server] Authenticating client");
+        let (prefix, prefix_len) = read_auth_prefix(&mut tls_stream).await?;
+        std::result::Result::<_, AnyTlsError>::Ok((tls_stream, prefix, prefix_len))
+    };
+    let (mut tls_stream, prefix, prefix_len) = match limits.handshake_timeout {
+        Some(dur) => match timeout(dur, entry.instrument(handshake_span.clone())).await {
+            Ok(res) => res?,
+            Err(_) => {
+                tracing::debug!(
+                    "[Server] Entry phase timed out after {}s for {}",
+                    dur.as_secs(),
+                    peer_addr
+                );
+                return Err(AnyTlsError::Protocol(format!(
+                    "handshake/auth timeout for {peer_addr}"
+                )));
+            }
+        },
+        None => entry.instrument(handshake_span.clone()).await?,
+    };
     let (_, server_connection) = tls_stream.get_ref();
     if let Some(protocol) = server_connection.protocol_version() {
         handshake_span.record("tls_version", field::display(format!("{:?}", protocol)));
@@ -182,11 +298,8 @@ async fn handle_connection(
         );
     }
 
-    // Authenticate client: read the fixed auth header manually so that an
-    // unauthenticated connection can be forwarded verbatim (bytes already read
-    // are replayed to the forward target).
-    tracing::debug!("[Server] Authenticating client");
-    let (prefix, prefix_len) = read_auth_prefix(&mut tls_stream).await?;
+    // Authenticate client decision (the auth prefix was already read by the
+    // timed entry phase above).
     let authenticated =
         prefix_len == PASSWORD_DIGEST_SIZE + 2 && prefix[..PASSWORD_DIGEST_SIZE] == password_hash;
     if !authenticated {
@@ -222,12 +335,15 @@ async fn handle_connection(
     let (reader, writer) = tokio::io::split(tls_stream);
     tracing::debug!("[Server] Client authenticated");
 
-    // Create callback channel for new streams
+    // Create callback channel for new streams (bounded: a stalled accept
+    // side applies backpressure via rejection instead of growing memory)
     let (stream_callback_tx, mut stream_callback_rx) =
-        tokio::sync::mpsc::unbounded_channel::<Arc<crate::session::Stream>>();
+        tokio::sync::mpsc::channel::<Arc<crate::session::Stream>>(STREAM_CALLBACK_QUEUE_CAPACITY);
 
     // Create server session
-    let mut session = Session::new_server(reader, writer, padding);
+    let session = Session::new_server(reader, writer, padding)
+        .with_max_streams_per_session(limits.max_streams_per_session);
+    let mut session = session;
     session.set_server_settings(server_settings.clone());
 
     // Set callback channel in session

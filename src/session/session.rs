@@ -13,19 +13,23 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, RwLock, mpsc};
 use tokio::time::{self, Duration, Instant, MissedTickBehavior};
 use tokio_util::sync::PollSender;
-use tracing::{field, info_span};
+use tracing::{Instrument, field, info_span};
 
 /// Capacity of the per-session stream->wire queue, in frames.
 /// Bounds memory when the remote consumer is slower than the sources feeding
 /// streams (jxo-me/anytls-rs#3 OOM). 64 frames x ~8KiB ≈ 512KiB per session.
 pub const STREAM_DATA_QUEUE_CAPACITY: usize = 64;
 
+/// Default admission limit for concurrently registered streams on a server
+/// session. Deliberately lenient: browsers and apps routinely multiplex far
+/// fewer streams over one session. 0 disables the limit.
+pub const DEFAULT_MAX_STREAMS_PER_SESSION: usize = 1024;
+
 static SESSION_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 use tokio_util::codec::Decoder;
 
 /// Type alias for new stream callback channel
-type NewStreamCallback =
-    Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<Arc<Stream>>>>>;
+type NewStreamCallback = Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::Sender<Arc<Stream>>>>>;
 
 /// Item flowing through the per-session bounded stream->wire queue.
 pub type StreamQueueItem = (u32, StreamCommand);
@@ -77,7 +81,7 @@ pub(crate) async fn supervise_transport(
     mut a: tokio::task::JoinHandle<()>,
     mut b: tokio::task::JoinHandle<()>,
 ) {
-    let mut sibling = (tokio::select! {
+    let mut sibling = tokio::select! {
         _ = &mut a => {
             tracing::debug!(
                 session_id = session.id(),
@@ -92,7 +96,7 @@ pub(crate) async fn supervise_transport(
             );
             a
         }
-    });
+    };
     let _ = session.close().await;
     if tokio::time::timeout(Duration::from_secs(5), &mut sibling)
         .await
@@ -129,6 +133,10 @@ pub struct Session {
     // Number of live streams (both maps). Used by the client session pool to
     // decide when a session is safe to reuse or expire.
     active_streams: Arc<std::sync::atomic::AtomicUsize>,
+
+    // Admission limit for concurrently registered streams on this session
+    // (server side). Lenient by default; see with_max_streams_per_session.
+    max_streams_per_session: usize,
 
     // Session state
     is_closed: Arc<std::sync::atomic::AtomicBool>,
@@ -215,6 +223,7 @@ impl Session {
             stream_data_rx: Arc::new(tokio::sync::Mutex::new(Some(stream_data_rx))),
             stream_receive_tx: Arc::new(RwLock::new(HashMap::new())),
             active_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_streams_per_session: DEFAULT_MAX_STREAMS_PER_SESSION,
             is_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             padding: Arc::new(RwLock::new(padding)),
             is_client: true,
@@ -252,6 +261,7 @@ impl Session {
             stream_data_rx: Arc::new(tokio::sync::Mutex::new(Some(stream_data_rx))),
             stream_receive_tx: Arc::new(RwLock::new(HashMap::new())),
             active_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_streams_per_session: DEFAULT_MAX_STREAMS_PER_SESSION,
             is_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             padding: Arc::new(RwLock::new(padding)),
             is_client: false,
@@ -273,11 +283,12 @@ impl Session {
         self.id
     }
 
-    /// Set callback for new streams (server side only)
-    pub fn set_stream_callback(
-        &mut self,
-        callback: tokio::sync::mpsc::UnboundedSender<Arc<Stream>>,
-    ) {
+    /// Set callback for new streams (server side only).
+    ///
+    /// The channel is bounded on purpose: when the server's accept side
+    /// cannot keep up, additional streams are rejected with a SynAck error
+    /// instead of piling up unboundedly in memory.
+    pub fn set_stream_callback(&mut self, callback: tokio::sync::mpsc::Sender<Arc<Stream>>) {
         if !self.is_client {
             self.on_new_stream = Some(Arc::new(tokio::sync::Mutex::new(Some(callback))));
         }
@@ -286,6 +297,13 @@ impl Session {
     /// Set server settings to send back to clients during handshake (server side)
     pub fn set_server_settings(&mut self, settings: Option<StringMap>) {
         self.server_settings = settings;
+    }
+
+    /// Configure the maximum number of concurrently registered streams on
+    /// this session (server side). 0 disables the limit.
+    pub fn with_max_streams_per_session(mut self, limit: usize) -> Self {
+        self.max_streams_per_session = limit;
+        self
     }
 
     /// Check if session is closed
@@ -408,6 +426,27 @@ impl Session {
         }
     }
 
+    /// Tell the peer that opening `stream_id` failed, using the same
+    /// SynAck-with-error convention the reference implementation uses for
+    /// connect failures. No-op for pre-v2 peers (which ignore SynAck).
+    async fn reject_stream_open(&self, stream_id: u32, reason: &str) {
+        if self.peer_version() >= 2 {
+            let frame = Frame::with_data(
+                Command::SynAck,
+                stream_id,
+                bytes::Bytes::from(format!("open rejected: {reason}")),
+            );
+            if let Err(e) = self.write_control_frame(frame).await {
+                tracing::debug!(
+                    session_id = self.id(),
+                    stream_id,
+                    "[Session] Failed to send rejection SynAck: {}",
+                    e
+                );
+            }
+        }
+    }
+
     /// True while at least one stream is registered on this session.
     pub fn has_active_streams(&self) -> bool {
         self.active_streams
@@ -446,7 +485,15 @@ impl Session {
             bytes_in = field::Empty,
             iterations = field::Empty
         );
-        let _recv_guard = recv_span.enter();
+        // Instrument (not enter): the loop awaits across iterations, and an
+        // entered guard must never be held across an await point.
+        self.recv_loop_inner(&recv_span)
+            .instrument(recv_span.clone())
+            .await
+    }
+
+    async fn recv_loop_inner(&self, recv_span: &tracing::Span) -> Result<()> {
+        let session_id = self.id();
         tracing::debug!(
             session_id = session_id,
             is_client = self.is_client,
@@ -674,6 +721,27 @@ impl Session {
                         stream_id
                     );
 
+                    // Admission control: reject streams beyond the configured
+                    // per-session cap. The client learns via a SynAck error
+                    // frame (protocol v2+), the same channel the reference
+                    // implementation uses for connect failures.
+                    if self.max_streams_per_session > 0
+                        && self
+                            .active_streams
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            >= self.max_streams_per_session
+                    {
+                        tracing::warn!(
+                            session_id = session_id,
+                            stream_id,
+                            limit = self.max_streams_per_session,
+                            "[Session] SYN rejected: per-session stream limit reached"
+                        );
+                        self.reject_stream_open(stream_id, "too many concurrent streams")
+                            .await;
+                        return Ok(());
+                    }
+
                     let (receive_tx, receive_rx) = mpsc::unbounded_channel();
 
                     // 创建 StreamReader
@@ -694,16 +762,31 @@ impl Session {
                         stream_id
                     );
 
-                    // Notify callback if set
+                    // Notify callback if set. The channel is bounded; a full
+                    // backlog means the server cannot accept more streams
+                    // right now, so fail fast instead of growing memory.
+                    // try_send keeps the receive loop non-blocking.
+                    let mut rejected = false;
                     if let Some(callback_guard) = &self.on_new_stream {
                         let callback = callback_guard.lock().await;
                         if let Some(tx) = callback.as_ref() {
-                            tracing::debug!(
-                                session_id = session_id,
-                                "[Session] Sending stream {} to callback",
-                                stream_id
-                            );
-                            let _ = tx.send(stream.clone());
+                            match tx.try_send(stream.clone()) {
+                                Ok(()) => {
+                                    tracing::debug!(
+                                        session_id = session_id,
+                                        "[Session] Sending stream {} to callback",
+                                        stream_id
+                                    );
+                                }
+                                Err(_) => {
+                                    tracing::warn!(
+                                        session_id = session_id,
+                                        stream_id,
+                                        "[Session] SYN rejected: stream backlog full"
+                                    );
+                                    rejected = true;
+                                }
+                            }
                         } else {
                             tracing::warn!(
                                 session_id = session_id,
@@ -717,6 +800,11 @@ impl Session {
                             "[Session] No callback guard for stream {}",
                             stream_id
                         );
+                    }
+                    if rejected {
+                        self.finish_stream(stream_id).await;
+                        self.reject_stream_open(stream_id, "server busy").await;
+                        return Ok(());
                     }
                 } else {
                     tracing::warn!(
@@ -1406,7 +1494,15 @@ impl Session {
             bytes_out = field::Empty,
             iterations = field::Empty
         );
-        let _process_guard = process_span.enter();
+        // Instrument (not enter): this loop awaits across iterations, and an
+        // entered guard must never be held across an await point.
+        self.process_stream_data_inner(&process_span)
+            .instrument(process_span.clone())
+            .await
+    }
+
+    async fn process_stream_data_inner(&self, process_span: &tracing::Span) -> Result<()> {
+        let session_id = self.id();
         tracing::debug!(
             session_id = session_id,
             is_client = self.is_client,
@@ -2028,6 +2124,55 @@ mod tests {
             result.is_ok(),
             "concurrent open_stream/Fin/close deadlocked (lock-order regression)"
         );
+    }
+
+    /// SYN frames beyond the configured per-session stream cap must be
+    /// rejected without registering the stream.
+    #[tokio::test]
+    async fn test_stream_cap_rejects_excess_syn() {
+        let _ = tracing_subscriber::fmt::try_init();
+
+        let (client_stream, server_stream) = create_connected_streams();
+        let (_client_read, _client_write) = tokio::io::split(client_stream);
+        let (server_read, server_write) = tokio::io::split(server_stream);
+
+        let padding = create_test_padding();
+        let server_session = Arc::new(
+            Session::new_server(server_read, server_write, padding).with_max_streams_per_session(1),
+        );
+        server_session
+            .peer_version
+            .store(2, std::sync::atomic::Ordering::Relaxed);
+
+        server_session
+            .handle_frame(Frame::control(Command::Syn, 1))
+            .await
+            .unwrap();
+        assert!(server_session.streams.read().await.contains_key(&1));
+
+        // Second stream exceeds the cap: rejected, not registered.
+        server_session
+            .handle_frame(Frame::control(Command::Syn, 3))
+            .await
+            .unwrap();
+        assert!(
+            !server_session.streams.read().await.contains_key(&3),
+            "SYN beyond the cap must not register the stream"
+        );
+        assert_eq!(
+            server_session
+                .active_streams
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        // After the first stream finishes, a new one is admitted again.
+        server_session.finish_stream(1).await;
+        server_session
+            .handle_frame(Frame::control(Command::Syn, 5))
+            .await
+            .unwrap();
+        assert!(server_session.streams.read().await.contains_key(&5));
     }
 
     /// A FIN frame half-closes the stream: it must remove the

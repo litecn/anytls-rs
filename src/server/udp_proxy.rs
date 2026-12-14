@@ -25,7 +25,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tracing::{field, info_span};
+use tracing::{Instrument, field, info_span};
 
 const MAX_UDP_PACKET_SIZE: usize = 65535;
 
@@ -56,7 +56,19 @@ pub async fn handle_udp_over_tcp(
         bytes_in = field::Empty,
         bytes_out = field::Empty
     );
-    let _udp_guard = udp_span.enter();
+    // Instrument (not enter): the proxy awaits across the whole relay, and
+    // an entered guard must never be held across an await point.
+    handle_udp_over_tcp_inner(stream, outbound_proxy, &udp_span)
+        .instrument(udp_span.clone())
+        .await
+}
+
+async fn handle_udp_over_tcp_inner(
+    stream: Arc<Stream>,
+    outbound_proxy: Option<Arc<OutboundProxy>>,
+    udp_span: &tracing::Span,
+) -> Result<()> {
+    let stream_id = stream.id();
 
     tracing::debug!("[UDP] Starting UDP over TCP proxy for stream {}", stream_id);
 

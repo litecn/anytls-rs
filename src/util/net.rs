@@ -98,6 +98,33 @@ pub fn configure_tcp_stream(stream: &TcpStream, context: &str) {
     }
 }
 
+/// Wait for both directions of a relay (spawned copy tasks) to finish.
+///
+/// When one direction ends, the sibling gets a grace period to drain — the
+/// peer's FIN may still be in flight — and is then cancelled. Without the
+/// grace cap, relays would hang forever against peers that never send FIN
+/// (pre-0.5.8 clients), leaking the task and the outbound connection.
+pub async fn join_relay_with_grace(
+    mut a: tokio::task::JoinHandle<()>,
+    mut b: tokio::task::JoinHandle<()>,
+    grace: std::time::Duration,
+) {
+    tokio::select! {
+        _ = &mut a => settle_sibling(&mut b, grace).await,
+        _ = &mut b => settle_sibling(&mut a, grace).await,
+    }
+}
+
+async fn settle_sibling(sibling: &mut tokio::task::JoinHandle<()>, grace: std::time::Duration) {
+    if tokio::time::timeout(grace, &mut *sibling).await.is_err() {
+        tracing::debug!(
+            "relay sibling did not finish within {:?}; cancelling",
+            grace
+        );
+        sibling.abort();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,32 +182,5 @@ mod tests {
         assert!(backoff > 0);
         crate::util::handle_accept_error("Test", &einval, &mut backoff).await;
         assert_eq!(backoff, 0);
-    }
-}
-
-/// Wait for both directions of a relay (spawned copy tasks) to finish.
-///
-/// When one direction ends, the sibling gets a grace period to drain — the
-/// peer's FIN may still be in flight — and is then cancelled. Without the
-/// grace cap, relays would hang forever against peers that never send FIN
-/// (pre-0.5.8 clients), leaking the task and the outbound connection.
-pub async fn join_relay_with_grace(
-    mut a: tokio::task::JoinHandle<()>,
-    mut b: tokio::task::JoinHandle<()>,
-    grace: std::time::Duration,
-) {
-    tokio::select! {
-        _ = &mut a => settle_sibling(&mut b, grace).await,
-        _ = &mut b => settle_sibling(&mut a, grace).await,
-    }
-}
-
-async fn settle_sibling(sibling: &mut tokio::task::JoinHandle<()>, grace: std::time::Duration) {
-    if tokio::time::timeout(grace, &mut *sibling).await.is_err() {
-        tracing::debug!(
-            "relay sibling did not finish within {:?}; cancelling",
-            grace
-        );
-        sibling.abort();
     }
 }
