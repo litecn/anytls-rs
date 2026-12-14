@@ -2,6 +2,53 @@
 
 All notable changes to this project will be documented in this file. Dates use `YYYY-MM-DD`.
 
+## [0.5.8] - 2026-12-14
+
+Compatibility-first release: a full audit pass over the session, server, and UDP
+subsystems, with every change verified against third-party clients (sing-box /
+NekoBox Go library, ssrlive reference binaries). No wire-format or auth changes.
+
+### Added
+- **UoT Datagram mode (server)**: UDP-over-TCP streams with `isConnect=0`
+  (ssrlive-style per-packet addressing) are now relayed in addition to the
+  existing Connect mode, with source addresses tagged on replies
+- `ANYTLS_PASSWORD` environment variable as a fallback for `-p`/`--password`
+- `--handshake-timeout` (default 30s, 0 disables), `--max-connections`
+  (default unlimited), `--max-streams-per-session` (default 1024, 0 disables)
+- Fixed Linux build script `build-linux.sh` (Docker + rust:1-alpine musl,
+  output to `dist/`)
+
+### Fixed
+- **Stream lifecycle (P0)**: FIN frames now implement half-close semantics;
+  closed streams are removed from the session maps, so long-lived multiplexed
+  sessions no longer leak stream slots until the per-session limit rejects
+  new streams ("connection timeout" symptoms with NekoBox)
+- Session reuse after concurrent traffic; `idle_since` only counts idle time
+  (previously could retire sessions with active streams)
+- Writer-lock reentrancy deadlock on weak-network write errors; close-notify
+  race; Alert-path teardown now unified with session close
+- Server: TLS handshake timeout + admission control, mutex poisoning recovery,
+  `instrument`ed spans (correct session_id in logs)
+- `--forward https://` outbound now verifies TLS against system root certs;
+  decoy relay no longer replays attacker-controlled prefix bytes; decoy connect timeout
+- UDP: connected per-family outbound sockets (IPv6 fixed, source filtering),
+  domain passthrough to SOCKS5 proxy (no local DNS leak), EOF vs empty
+  datagram distinction, FRAG handling, 15s ASSOCIATE timeout, 5min idle relay
+  timeout, exact UoT magic match
+- Auth: constant-time password/prefix comparison (`subtle`)
+- Client: CONNECT pipelined bytes forwarded, case-insensitive `Host:`,
+  heartbeat parameter validation, mixed-listener peek backoff
+- Logging: auth failures at debug level, SynAck error details sanitized,
+  destination addresses sanitized against log injection
+
+## [0.5.7] - 2026-12-10
+
+### Fixed
+- NekoBox connection stalls when a custom `--padding-scheme` file randomizes
+  first-packet padding: the server now reads the padding length from the auth
+  prefix instead of consuming extra bytes, and the packet counter is 1-based
+  to match the Go reference implementation
+
 ## [0.5.6] - 2026-11-11
 
 ### Added
