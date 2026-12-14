@@ -99,8 +99,14 @@ pub fn create_server_config_from_files<P: AsRef<Path>>(
     Ok(Arc::new(config))
 }
 
-/// Certificate verifier that accepts all certificates (for testing only)
-/// Similar to Go's InsecureSkipVerify: true
+/// Certificate verifier that accepts all certificates.
+///
+/// This is intentional for the AnyTLS channel itself: the protocol is
+/// password-authenticated (the 32-byte digest in the auth header is the real
+/// credential), deployments commonly use self-signed or ACME-adjacent
+/// certificates, and pinning would add no security on top of the password.
+/// Do NOT reuse this config for outbound connections to third-party services
+/// (see `forward_tls_config` in `server::forward` for the verified variant).
 #[derive(Debug)]
 struct NoCertificateVerification;
 
@@ -154,13 +160,14 @@ impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
     }
 }
 
-/// Create a client TLS config with insecure verification (for testing)
-/// This accepts self-signed certificates, similar to Go's InsecureSkipVerify: true
+/// Create a client TLS config for the AnyTLS channel.
+///
+/// Verification is intentionally skipped: AnyTLS authenticates with the
+/// password digest in its own header, and self-signed server certificates are
+/// the norm. See the note on `NoCertificateVerification` before reusing this
+/// for third-party endpoints.
 pub fn create_client_config() -> Result<Arc<ClientConfig>> {
     let root_store = RootCertStore::empty();
-
-    // For testing, we'll accept any certificate
-    // In production, you should load proper root certificates
 
     let mut config = ClientConfig::builder()
         .with_root_certificates(root_store)

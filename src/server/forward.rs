@@ -8,10 +8,17 @@
 //!
 //! Ported from ssrlive/anytls-rs.
 
-use crate::util::{AnyTlsError, Result};
+use crate::util::{AnyTlsError, Result, split_host_port_strict};
+use rand::RngCore;
 use std::io;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+/// Connect timeout for the decoy leg. The decoy is normally a local or
+/// well-connected service; a stalled target must not pin the relay task.
+const FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The decoy target for unauthenticated connections (http:// or https:// URL).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,9 +55,7 @@ impl ForwardTarget {
                 "forward URL must include a host: {url}"
             )));
         }
-        let (host, port) = split_host_port(authority).ok_or_else(|| {
-            AnyTlsError::Config(format!("forward URL must include a host: {url}"))
-        })?;
+        let (host, port) = split_host_port_strict(authority)?;
         let port = match port {
             Some(port) => port,
             None if https => 443,
@@ -62,22 +67,6 @@ impl ForwardTarget {
             )));
         }
         Ok(Self { https, host, port })
-    }
-}
-
-fn split_host_port(authority: &str) -> Option<(String, Option<u16>)> {
-    if let Some(rest) = authority.strip_prefix('[') {
-        // IPv6 literal: [::1]:8443
-        let (host, tail) = rest.split_once(']')?;
-        let port = match tail {
-            "" => None,
-            tail => Some(tail.strip_prefix(':')?.parse::<u16>().ok()?),
-        };
-        return Some((host.to_string(), port));
-    }
-    match authority.rsplit_once(':') {
-        Some((host, port)) => Some((host.to_string(), port.parse::<u16>().ok())),
-        None => Some((authority.to_string(), None)),
     }
 }
 
@@ -137,30 +126,94 @@ impl AsyncWrite for ForwardOutbound {
     }
 }
 
-/// Relay an unauthenticated TLS connection (plus the already-read auth prefix)
-/// to the configured forward target.
+/// Client config for the `--forward https://` leg, verified against the
+/// system trust store (the decoy is a real public HTTPS service; unlike the
+/// AnyTLS channel, there is no reason to skip verification here).
+fn forward_tls_config() -> Result<std::sync::Arc<rustls::ClientConfig>> {
+    use std::sync::OnceLock;
+    static CONFIG: OnceLock<std::sync::Arc<rustls::ClientConfig>> = OnceLock::new();
+    if let Some(cached) = CONFIG.get() {
+        return Ok(cached.clone());
+    }
+    let built = (|| -> Result<std::sync::Arc<rustls::ClientConfig>> {
+        let mut root_store = rustls::RootCertStore::empty();
+        let certs = rustls_native_certs::load_native_certs();
+        if !certs.errors.is_empty() {
+            tracing::warn!(
+                "[Forward] Errors loading system root certificates: {:?}",
+                certs.errors
+            );
+        }
+        let mut accepted = 0usize;
+        for cert in certs.certs {
+            if root_store.add(cert).is_ok() {
+                accepted += 1;
+            }
+        }
+        if accepted == 0 {
+            return Err(AnyTlsError::Tls(
+                "no usable system root certificates found for --forward https".into(),
+            ));
+        }
+        tracing::debug!("[Forward] Loaded {accepted} system root certificates");
+        Ok(std::sync::Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        ))
+    })();
+    match built {
+        Ok(cfg) => {
+            let _ = CONFIG.set(cfg.clone());
+            Ok(cfg)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Relay an unauthenticated TLS connection to the configured forward target.
+///
+/// The already-read auth prefix is *not* replayed verbatim: those bytes are
+/// attacker-controlled, and prepending them to a stream the decoy will parse
+/// (often behind an HTTP front-end) is a request-smuggling surface. Instead a
+/// fixed-length random filler of the same size is sent, preserving the wire
+/// shape of the reference implementation's verbatim relay.
 pub async fn relay_forward_stream<S>(
     peer_addr: &str,
     target: &ForwardTarget,
     inbound: S,
-    prefix: Vec<u8>,
+    prefix_len: usize,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let tcp = TcpStream::connect((target.host.as_str(), target.port)).await?;
-    let mut outbound = if target.https {
-        let config = crate::util::create_client_config()
-            .map_err(|e| AnyTlsError::Tls(format!("forward TLS config: {e}")))?;
-        let connector = tokio_rustls::TlsConnector::from(config);
-        let server_name = rustls_server_name(&target.host)?;
-        let tls = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| AnyTlsError::Tls(format!("forward TLS handshake failed: {e}")))?;
-        ForwardOutbound::Https(Box::new(tls))
-    } else {
-        ForwardOutbound::Http(tcp)
+    // Bound the whole outbound establishment (TCP connect + optional TLS
+    // handshake): a stalled decoy must not pin this task.
+    let setup = async {
+        let tcp = TcpStream::connect((target.host.as_str(), target.port)).await?;
+        if target.https {
+            let config = forward_tls_config()?;
+            let connector = tokio_rustls::TlsConnector::from(config);
+            let server_name = rustls_server_name(&target.host)?;
+            let tls = connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|e| AnyTlsError::Tls(format!("forward TLS handshake failed: {e}")))?;
+            std::result::Result::<_, AnyTlsError>::Ok(ForwardOutbound::Https(Box::new(tls)))
+        } else {
+            Ok(ForwardOutbound::Http(tcp))
+        }
+    };
+    let mut outbound = match timeout(FORWARD_CONNECT_TIMEOUT, setup).await {
+        Ok(res) => res?,
+        Err(_) => {
+            return Err(AnyTlsError::Protocol(format!(
+                "forward connect timeout ({}s) to {}:{}",
+                FORWARD_CONNECT_TIMEOUT.as_secs(),
+                target.host,
+                target.port
+            )));
+        }
     };
     tracing::trace!(
         "[Forward] Relaying unauthenticated connection from {} to {}:{} ({})",
@@ -169,8 +222,12 @@ where
         target.port,
         if target.https { "https" } else { "http" }
     );
-    outbound.write_all(&prefix).await?;
-    outbound.flush().await?;
+    if prefix_len > 0 {
+        let mut filler = vec![0u8; prefix_len];
+        rand::rng().fill_bytes(&mut filler);
+        outbound.write_all(&filler).await?;
+        outbound.flush().await?;
+    }
     let mut inbound = inbound;
     let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await?;
     Ok(())
@@ -256,15 +313,17 @@ mod tests {
 
         let target = ForwardTarget::parse(&format!("http://{}", origin_addr)).unwrap();
         let (client, server) = tokio::io::duplex(1024);
-        let prefix = b"probe-bytes".to_vec();
+        let prefix_len = 11usize;
         let relay = tokio::spawn(async move {
-            let _ = relay_forward_stream("test", &target, server, prefix).await;
+            let _ = relay_forward_stream("test", &target, server, prefix_len).await;
         });
 
         let mut client = client;
         let mut buf = [0u8; 16];
         let n = client.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"probe-bytes");
+        // The relay replays the prefix *length* with random filler, never the
+        // attacker's original bytes.
+        assert_eq!(n, prefix_len);
         relay.abort();
         echo.abort();
     }

@@ -1,5 +1,6 @@
 //! Network-related utilities (TCP tuning)
 
+use crate::util::{AnyTlsError, Result};
 use std::io::ErrorKind;
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -73,6 +74,47 @@ pub async fn handle_accept_error(context: &str, err: &std::io::Error, backoff_us
 }
 
 /// Enable low-latency options on a TCP stream (best-effort).
+/// Split an authority (`host`, `host:port`, `[v6]`, `[v6]:port`) into its
+/// parts. Unlike a lenient parse, a present-but-invalid port is an error
+/// (`Ok(host, None)` only when no port was written at all).
+pub fn split_host_port_strict(authority: &str) -> Result<(String, Option<u16>)> {
+    if authority.is_empty() {
+        return Err(AnyTlsError::Config("empty host".into()));
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        // IPv6 literal: [::1]:8443
+        let (host, tail) = rest.split_once(']').ok_or_else(|| {
+            AnyTlsError::Config(format!("unterminated IPv6 literal: {authority}"))
+        })?;
+        match tail {
+            "" => Ok((host.to_string(), None)),
+            tail => {
+                let port_str = tail.strip_prefix(':').ok_or_else(|| {
+                    AnyTlsError::Config(format!("invalid IPv6 authority: {authority}"))
+                })?;
+                let port: u16 = port_str
+                    .parse()
+                    .map_err(|_| AnyTlsError::Config(format!("invalid port in {authority:?}")))?;
+                Ok((host.to_string(), Some(port)))
+            }
+        }
+    } else if let Some((host, port_str)) = authority.rsplit_once(':') {
+        // A colon means a port was intended; reject garbage instead of
+        // silently ignoring it.
+        if host.is_empty() {
+            return Err(AnyTlsError::Config(format!(
+                "missing host in {authority:?}"
+            )));
+        }
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| AnyTlsError::Config(format!("invalid port in {authority:?}")))?;
+        Ok((host.to_string(), Some(port)))
+    } else {
+        Ok((authority.to_string(), None))
+    }
+}
+
 pub fn configure_tcp_stream(stream: &TcpStream, context: &str) {
     if let Err(err) = stream.set_nodelay(true) {
         debug!(
@@ -128,6 +170,31 @@ async fn settle_sibling(sibling: &mut tokio::task::JoinHandle<()>, grace: std::t
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_host_port_strict_cases() {
+        assert_eq!(
+            split_host_port_strict("example.com").unwrap(),
+            ("example.com".into(), None)
+        );
+        assert_eq!(
+            split_host_port_strict("example.com:8443").unwrap(),
+            ("example.com".into(), Some(8443))
+        );
+        assert_eq!(
+            split_host_port_strict("[::1]:9443").unwrap(),
+            ("::1".into(), Some(9443))
+        );
+        assert_eq!(
+            split_host_port_strict("[::1]").unwrap(),
+            ("::1".into(), None)
+        );
+        // A present-but-invalid port must be an error, not silently ignored.
+        assert!(split_host_port_strict("example.com:abc").is_err());
+        assert!(split_host_port_strict("example.com:99999").is_err());
+        assert!(split_host_port_strict("[::1abc").is_err());
+        assert!(split_host_port_strict("").is_err());
+    }
 
     #[test]
     fn emfile_enfile_are_retryable() {

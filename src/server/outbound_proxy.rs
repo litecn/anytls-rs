@@ -8,7 +8,7 @@
 //! Ported from ssrlive/anytls-rs commit "add outbound proxy for server",
 //! reimplemented without the socks5-impl dependency.
 
-use crate::util::{AnyTlsError, Result};
+use crate::util::{AnyTlsError, Result, split_host_port_strict};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -85,7 +85,7 @@ impl OutboundProxy {
                 (Some(user.to_string()), pass)
             }
         };
-        let (host, port) = split_host_port(host_port).ok_or_else(|| {
+        let (host, port) = split_host_port_strict(host_port).map_err(|_| {
             AnyTlsError::Config(format!("outbound proxy URL must include host:port: {url}"))
         })?;
         if host.is_empty() {
@@ -494,22 +494,6 @@ fn socks5_reply_error(rep: u8) -> &'static str {
         0x07 => "command not supported",
         0x08 => "address type not supported",
         _ => "unknown error",
-    }
-}
-
-fn split_host_port(authority: &str) -> Option<(String, Option<u16>)> {
-    if let Some(rest) = authority.strip_prefix('[') {
-        // IPv6 literal: [::1]:1080
-        let (host, tail) = rest.split_once(']')?;
-        let port = match tail {
-            "" => None,
-            tail => Some(tail.strip_prefix(':')?.parse::<u16>().ok()?),
-        };
-        return Some((host.to_string(), port));
-    }
-    match authority.rsplit_once(':') {
-        Some((host, port)) => Some((host.to_string(), port.parse::<u16>().ok())),
-        None => Some((authority.to_string(), None)),
     }
 }
 

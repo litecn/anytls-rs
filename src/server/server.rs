@@ -310,7 +310,7 @@ async fn handle_connection(
                 target.host,
                 target.port
             );
-            if let Err(e) = relay_forward_stream(&peer_addr, target, tls_stream, prefix).await {
+            if let Err(e) = relay_forward_stream(&peer_addr, target, tls_stream, prefix_len).await {
                 tracing::debug!("[Server] Forward relay failed for {}: {}", peer_addr, e);
             }
             return Ok(());
