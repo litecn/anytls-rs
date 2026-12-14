@@ -318,34 +318,11 @@ async fn handle_connection(
         session_id = session_clone.id(),
         peer_addr = %peer_addr
     );
-    tokio::spawn(
+    let recv_handle = tokio::spawn(
         async move {
             tracing::debug!("[Server] recv_loop task spawned");
-            match session_clone.recv_loop().await {
-                Ok(()) => {
-                    tracing::debug!("[Server] recv_loop task completed normally");
-                }
-                Err(AnyTlsError::Io(e)) => {
-                    // Check if this is a close_notify error (normal connection close)
-                    let error_msg = e.to_string();
-                    if error_msg.contains("close_notify")
-                        || error_msg.contains("unexpected EOF")
-                        || e.kind() == std::io::ErrorKind::UnexpectedEof
-                    {
-                        tracing::debug!(
-                            "[Server] recv_loop task ended: Connection closed by client (no close_notify) - this is normal"
-                        );
-                    } else {
-                        tracing::error!("[Server] recv_loop task error: {}", e);
-                    }
-                }
-                Err(AnyTlsError::SessionClosed) => {
-                    tracing::debug!("[Server] recv_loop task ended: Session closed");
-                }
-                Err(e) => {
-                    tracing::error!("[Server] recv_loop task error: {}", e);
-                }
-            }
+            let r = session_clone.recv_loop().await;
+            crate::session::log_transport_exit("recv_loop", r);
         }
         .instrument(recv_span),
     );
@@ -358,17 +335,21 @@ async fn handle_connection(
         session_id = session_clone.id(),
         peer_addr = %peer_addr
     );
-    tokio::spawn(
+    let process_handle = tokio::spawn(
         async move {
             tracing::debug!("[Server] process_stream_data task spawned");
-            if let Err(e) = session_clone.process_stream_data().await {
-                tracing::error!("[Server] process_stream_data task error: {}", e);
-            } else {
-                tracing::debug!("[Server] process_stream_data task completed normally");
-            }
+            let r = session_clone.process_stream_data().await;
+            crate::session::log_transport_exit("process_stream_data", r);
         }
         .instrument(process_span),
     );
+
+    // Supervise the transport pair: if either half exits, close the session
+    // and let the sibling unwind instead of lingering as a zombie.
+    let supervisor_session = Arc::clone(&session);
+    tokio::spawn(async move {
+        crate::session::supervise_transport(&supervisor_session, recv_handle, process_handle).await;
+    });
 
     tracing::debug!("[Server] Connection handler setup complete");
 

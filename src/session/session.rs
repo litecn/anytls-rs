@@ -42,6 +42,70 @@ struct HeartbeatState {
     last_received: tokio::sync::Mutex<Instant>,
 }
 
+/// Log the exit of a transport task (recv_loop / process_stream_data).
+pub(crate) fn log_transport_exit(name: &str, result: Result<()>) {
+    match result {
+        Ok(()) => tracing::debug!("[Session] {name} task completed normally"),
+        Err(AnyTlsError::Io(e)) => {
+            let error_msg = e.to_string();
+            if error_msg.contains("close_notify")
+                || error_msg.contains("unexpected EOF")
+                || e.kind() == std::io::ErrorKind::UnexpectedEof
+            {
+                tracing::debug!(
+                    "[Session] {name} task ended: Connection closed by peer (no close_notify) - this is normal"
+                );
+            } else {
+                tracing::error!("[Session] {name} task error: {}", e);
+            }
+        }
+        Err(AnyTlsError::SessionClosed) => {
+            tracing::debug!("[Session] {name} task ended: Session closed");
+        }
+        Err(e) => {
+            tracing::error!("[Session] {name} task error: {}", e);
+        }
+    }
+}
+
+/// Supervise the recv_loop / process_stream_data pair: whichever half exits
+/// first means the session is half-dead (e.g. the writer failed while the
+/// reader is still parked). Close the session so both halves unwind, and
+/// wait for the sibling with a timeout so nothing lingers as a zombie.
+pub(crate) async fn supervise_transport(
+    session: &Arc<Session>,
+    mut a: tokio::task::JoinHandle<()>,
+    mut b: tokio::task::JoinHandle<()>,
+) {
+    let mut sibling = (tokio::select! {
+        _ = &mut a => {
+            tracing::debug!(
+                session_id = session.id(),
+                "[Session] Transport supervisor: recv half exited, closing session"
+            );
+            b
+        }
+        _ = &mut b => {
+            tracing::debug!(
+                session_id = session.id(),
+                "[Session] Transport supervisor: process half exited, closing session"
+            );
+            a
+        }
+    });
+    let _ = session.close().await;
+    if tokio::time::timeout(Duration::from_secs(5), &mut sibling)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            session_id = session.id(),
+            "[Session] Transport supervisor: sibling did not unwind within 5s; aborting"
+        );
+        sibling.abort();
+    }
+}
+
 /// Session manages multiple streams over a single TLS connection
 type StreamDataReceiver = mpsc::Receiver<StreamQueueItem>;
 
@@ -227,6 +291,27 @@ impl Session {
     /// Check if session is closed
     pub fn is_closed(&self) -> bool {
         self.is_closed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Wait until the session is closed.
+    ///
+    /// Registers as a waiter *before* checking the closed flag (via
+    /// `Notified::enable`), so a `close()` racing with this call can never be
+    /// missed — `notify_waiters()` alone stores no permit, and the plain
+    /// check-then-await order would leave a window where the notification is
+    /// lost and the waiter hangs forever.
+    pub async fn closed(&self) {
+        loop {
+            let mut notified = std::pin::pin!(self.close_notify.notified());
+            notified.as_mut().enable();
+            if self.is_closed() {
+                return;
+            }
+            notified.await;
+            if self.is_closed() {
+                return;
+            }
+        }
     }
 
     /// Close the session
@@ -795,8 +880,8 @@ impl Session {
                     "Unknown alert".to_string()
                 };
                 tracing::error!("[Session] Received Alert frame (fatal): {}", alert_msg);
-                // Close all streams (also removes receive senders so readers
-                // observe EOF), notifying outside the locks.
+                // Unify with the normal close path: drains streams (readers
+                // observe EOF), notifies waiters, and shuts the writer down.
                 let streams = self.drain_streams().await;
                 for stream in streams {
                     let error = AnyTlsError::Protocol(format!(
@@ -806,9 +891,13 @@ impl Session {
                     stream.close_with_error(error).await;
                     tracing::debug!("[Session] Closed stream {} due to alert", stream.id());
                 }
-                // Mark session as closed
-                self.is_closed
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Err(e) = self.close().await {
+                    tracing::debug!(
+                        session_id = session_id,
+                        "[Session] close() after alert: {}",
+                        e
+                    );
+                }
                 return Err(AnyTlsError::Protocol(format!("Alert: {}", alert_msg)));
             }
             Command::HeartRequest => {
@@ -1010,8 +1099,24 @@ impl Session {
         self.write_with_padding(buffer).await
     }
 
-    /// Write buffer to connection with padding applied
-    async fn write_with_padding(&self, mut buffer: BytesMut) -> Result<()> {
+    /// Write buffer to connection with padding applied.
+    ///
+    /// The actual write runs in [`Self::write_with_padding_inner`]; IO errors
+    /// are handled *after* the writer guard has been dropped. Calling
+    /// `handle_io_error` (which closes the session and re-locks the writer)
+    /// while holding the writer lock self-deadlocks, since tokio Mutex is not
+    /// reentrant.
+    async fn write_with_padding(&self, buffer: BytesMut) -> Result<()> {
+        if let Err((ctx, e)) = self.write_with_padding_inner(buffer).await {
+            return Err(self.handle_io_error(ctx, e).await);
+        }
+        Ok(())
+    }
+
+    async fn write_with_padding_inner(
+        &self,
+        mut buffer: BytesMut,
+    ) -> std::result::Result<(), (&'static str, std::io::Error)> {
         use crate::padding::CHECK_MARK;
         use crate::protocol::{Command, HEADER_OVERHEAD_SIZE};
         use bytes::BufMut;
@@ -1024,10 +1129,10 @@ impl Session {
             );
             let mut writer = self.writer.lock().await;
             if let Err(e) = writer.write_all(&buffer).await {
-                return Err(self.handle_io_error("write_without_padding", e).await);
+                return Err(("write_without_padding", e));
             }
             if let Err(e) = writer.flush().await {
-                return Err(self.handle_io_error("flush_without_padding", e).await);
+                return Err(("flush_without_padding", e));
             }
             tracing::debug!(
                 "[Session] write_with_padding: Successfully wrote {} bytes to connection",
@@ -1054,10 +1159,10 @@ impl Session {
             // set, but every subsequent packet takes this fast path).
             let mut writer = self.writer.lock().await;
             if let Err(e) = writer.write_all(&buffer).await {
-                return Err(self.handle_io_error("write_no_padding_stop", e).await);
+                return Err(("write_no_padding_stop", e));
             }
             if let Err(e) = writer.flush().await {
-                return Err(self.handle_io_error("flush_no_padding_stop", e).await);
+                return Err(("flush_no_padding_stop", e));
             }
             return Ok(());
         }
@@ -1069,10 +1174,10 @@ impl Session {
         if pkt_sizes.is_empty() {
             let mut writer = self.writer.lock().await;
             if let Err(e) = writer.write_all(&buffer).await {
-                return Err(self.handle_io_error("write_no_padding_sizes", e).await);
+                return Err(("write_no_padding_sizes", e));
             }
             if let Err(e) = writer.flush().await {
-                return Err(self.handle_io_error("flush_no_padding_sizes", e).await);
+                return Err(("flush_no_padding_sizes", e));
             }
             return Ok(());
         }
@@ -1115,7 +1220,7 @@ impl Session {
                     );
                 }
                 if let Err(e) = writer.write_all(&buffer[..size]).await {
-                    return Err(self.handle_io_error("write_padding_split_payload", e).await);
+                    return Err(("write_padding_split_payload", e));
                 }
                 buffer = buffer.split_off(size);
             } else if remain_payload_len > 0 {
@@ -1136,7 +1241,7 @@ impl Session {
                 }
 
                 if let Err(e) = writer.write_all(&buffer).await {
-                    return Err(self.handle_io_error("write_padding_payload_frame", e).await);
+                    return Err(("write_padding_payload_frame", e));
                 }
                 buffer.clear();
             } else {
@@ -1148,7 +1253,7 @@ impl Session {
                 padding_frame.put_slice(&vec![0u8; size]); // padding data (zeros)
 
                 if let Err(e) = writer.write_all(&padding_frame).await {
-                    return Err(self.handle_io_error("write_padding_frame_only", e).await);
+                    return Err(("write_padding_frame_only", e));
                 }
             }
         }
@@ -1160,13 +1265,13 @@ impl Session {
                 buffer.len()
             );
             if let Err(e) = writer.write_all(&buffer).await {
-                return Err(self.handle_io_error("write_remaining_payload", e).await);
+                return Err(("write_remaining_payload", e));
             }
         }
 
         tracing::trace!("[Session] write_with_padding: Flushing writer");
         if let Err(e) = writer.flush().await {
-            return Err(self.handle_io_error("flush_with_padding", e).await);
+            return Err(("flush_with_padding", e));
         }
         tracing::debug!("[Session] write_with_padding: Successfully wrote and flushed data");
         Ok(())
@@ -1194,50 +1299,31 @@ impl Session {
 
         // Start receive loop in background
         let session = Arc::clone(&self);
-        tokio::spawn(async move {
+        let recv_handle = tokio::spawn(async move {
             tracing::debug!(
                 "[Session] recv_loop task spawned (client={})",
                 session.is_client
             );
-            match session.recv_loop().await {
-                Ok(()) => {
-                    tracing::debug!("[Session] recv_loop task completed normally");
-                }
-                Err(AnyTlsError::Io(e)) => {
-                    // Check if this is a close_notify error (normal connection close)
-                    let error_msg = e.to_string();
-                    if error_msg.contains("close_notify")
-                        || error_msg.contains("unexpected EOF")
-                        || e.kind() == std::io::ErrorKind::UnexpectedEof
-                    {
-                        tracing::debug!(
-                            "[Session] recv_loop task ended: Connection closed by peer (no close_notify) - this is normal"
-                        );
-                    } else {
-                        tracing::error!("[Session] recv_loop task error: {}", e);
-                    }
-                }
-                Err(AnyTlsError::SessionClosed) => {
-                    tracing::debug!("[Session] recv_loop task ended: Session closed");
-                }
-                Err(e) => {
-                    tracing::error!("[Session] recv_loop task error: {}", e);
-                }
-            }
+            let r = session.recv_loop().await;
+            log_transport_exit("recv_loop", r);
         });
 
         // Start stream data processing in background
         let session = Arc::clone(&self);
-        tokio::spawn(async move {
+        let process_handle = tokio::spawn(async move {
             tracing::debug!(
                 "[Session] process_stream_data task spawned (client={})",
                 session.is_client
             );
-            if let Err(e) = session.process_stream_data().await {
-                tracing::error!("[Session] process_stream_data task error: {}", e);
-            } else {
-                tracing::debug!("[Session] process_stream_data task completed normally");
-            }
+            let r = session.process_stream_data().await;
+            log_transport_exit("process_stream_data", r);
+        });
+
+        // Supervise the transport pair: if either half exits, the session is
+        // half-dead; close it and wait for the sibling so no zombie remains.
+        let supervisor = Arc::clone(&self);
+        tokio::spawn(async move {
+            supervise_transport(&supervisor, recv_handle, process_handle).await;
         });
 
         if let Some(heartbeat_state) = self.heartbeat.as_ref().map(Arc::clone) {
@@ -1328,7 +1414,6 @@ impl Session {
         );
         let mut iteration = 0u64;
         let mut total_bytes_out: usize = 0;
-        let close_notify = Arc::clone(&self.close_notify);
         let receiver = {
             let mut guard = self.stream_data_rx.lock().await;
             guard.take()
@@ -1351,13 +1436,13 @@ impl Session {
             );
             let result = tokio::select! {
                 biased;
-                _ = close_notify.notified() => {
+                _ = self.closed() => {
                     tracing::debug!(
                         session_id = session_id,
                         "[Session] process_stream_data: Received close notification (iteration {})",
                         iteration
                     );
-                    break;
+                    None
                 }
                 result = receiver.recv() => result,
             };
@@ -1431,11 +1516,31 @@ impl Session {
                 None => {
                     tracing::debug!(
                         session_id = session_id,
-                        "[Session] process_stream_data: Channel closed, exiting after {} iterations",
+                        "[Session] process_stream_data: Channel closed or session closing, draining (iteration {})",
                         iteration
                     );
                     break;
                 }
+            }
+        }
+
+        // Best-effort drain: frames already queued when we woke up (or the
+        // channel closed) are written out until the first failure, so a close
+        // does not silently drop the tail of a stream (or its FIN).
+        loop {
+            match receiver.try_recv() {
+                Ok((stream_id, StreamCommand::Data(data))) => {
+                    if self.write_data_frame(stream_id, data).await.is_err() {
+                        break;
+                    }
+                }
+                Ok((stream_id, StreamCommand::Fin)) => {
+                    let frame = Frame::control(Command::Fin, stream_id);
+                    if self.write_frame(frame).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
             }
         }
 
@@ -1486,6 +1591,124 @@ mod tests {
     fn create_test_padding() -> Arc<PaddingFactory> {
         use crate::padding::DEFAULT_PADDING_SCHEME;
         Arc::new(PaddingFactory::new(DEFAULT_PADDING_SCHEME.as_bytes()).unwrap())
+    }
+
+    /// Core regression for the notify race: `close()` before
+    /// `process_stream_data` starts must not hang the task. The old code
+    /// awaited a bare `notified()` whose registration happened after
+    /// `close()`'s `notify_waiters()` (which stores no permit), so the
+    /// notification was lost and the task parked forever.
+    #[tokio::test]
+    async fn test_close_before_process_starts() {
+        let _ = tracing_subscriber::fmt::try_init();
+
+        let (client_stream, _server_stream) = create_connected_streams();
+        let (client_read, client_write) = tokio::io::split(client_stream);
+
+        let padding = create_test_padding();
+        let session = Arc::new(Session::new_client(
+            client_read,
+            client_write,
+            padding,
+            None,
+        ));
+
+        session.close().await.unwrap();
+
+        let s = session.clone();
+        let result = time::timeout(Duration::from_secs(2), async move {
+            s.process_stream_data().await
+        })
+        .await
+        .expect("process_stream_data must not hang when the session closed first");
+        result.unwrap();
+    }
+
+    /// Regression for the writer-lock reentrancy deadlock: a write IO error
+    /// inside `write_with_padding` used to call `handle_io_error` ->
+    /// `close()` while still holding the writer lock (tokio Mutex is not
+    /// reentrant) -> permanent deadlock.
+    #[tokio::test]
+    async fn test_write_io_error_does_not_deadlock() {
+        let _ = tracing_subscriber::fmt::try_init();
+
+        struct FailingWriter;
+        impl tokio::io::AsyncWrite for FailingWriter {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Err(std::io::Error::other("simulated write failure")))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let padding = create_test_padding();
+        let session = Arc::new(Session::new_client(
+            tokio::io::empty(),
+            FailingWriter,
+            padding,
+            None,
+        ));
+
+        // Any frame write must fail, close the session, and RETURN — not
+        // deadlock on the writer lock.
+        let s = session.clone();
+        let result = time::timeout(Duration::from_secs(2), async move {
+            s.write_control_frame(Frame::control(Command::HeartRequest, 0))
+                .await
+        })
+        .await
+        .expect("write error path deadlocked (writer-lock reentrancy regression)");
+        assert!(result.is_err());
+        assert!(session.is_closed());
+    }
+
+    /// Supervision: when one transport half exits, the session must be
+    /// closed and the sibling must unwind.
+    #[tokio::test]
+    async fn test_supervise_transport_closes_session() {
+        let _ = tracing_subscriber::fmt::try_init();
+
+        let (client_stream, _server_stream) = create_connected_streams();
+        let (client_read, client_write) = tokio::io::split(client_stream);
+
+        let padding = create_test_padding();
+        let session = Arc::new(Session::new_client(
+            client_read,
+            client_write,
+            padding,
+            None,
+        ));
+
+        // Half A: exits immediately. Half B: parks on closed() forever
+        // unless the supervisor closes the session.
+        let a = tokio::spawn(async {});
+        let s2 = session.clone();
+        let b = tokio::spawn(async move {
+            s2.closed().await;
+        });
+
+        let s = session.clone();
+        time::timeout(Duration::from_secs(3), async move {
+            supervise_transport(&s, a, b).await;
+        })
+        .await
+        .expect("supervise_transport hung (sibling did not unwind)");
+
+        assert!(session.is_closed(), "supervisor must close the session");
     }
 
     /// End-to-end: `shutdown()` on a client stream must emit a wire FIN that
